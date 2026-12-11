@@ -2,7 +2,9 @@
 #include "MachineIR.h"
 #include <algorithm>
 #include <array>
+#include <functional>
 #include <limits>
+#include <queue>
 #include <set>
 #include <stdexcept>
 #include <utility>
@@ -26,45 +28,44 @@ size_t number(MReg reg) {
 
 struct BlockLiveness {
   size_t start = 0;
-  std::set<size_t> use, def, liveIn, liveOut;
+  std::set<size_t> def, liveIn, liveOut;
 };
 
 std::vector<BlockLiveness> computeLiveness(const MFunction &function) {
   std::vector<BlockLiveness> blocks(function.blocks.size());
+  std::vector<std::vector<size_t>> predecessors(blocks.size());
+  std::vector<std::pair<size_t, size_t>> work;
   size_t position = 0;
   for (size_t i = 0; i < blocks.size(); ++i) {
     auto &block = blocks[i];
     block.start = position;
+    for (auto successor : function.blocks[i].successors)
+      predecessors.at(successor).push_back(i);
     const auto &insts = function.blocks[i].insts;
     position += std::max<size_t>(1, insts.size());
     for (const auto &inst : insts) {
       for (auto reg : inst.uses()) {
-        if (!block.def.count(number(reg)))
-          block.use.insert(number(reg));
+        const auto id = number(reg);
+        if (!block.def.count(id) && block.liveIn.insert(id).second)
+          work.emplace_back(i, id);
       }
       for (auto reg : inst.defs())
         block.def.insert(number(reg));
     }
   }
 
-  bool changed;
-  do {
-    changed = false;
-    for (size_t i = blocks.size(); i-- > 0;) {
-      auto &block = blocks[i];
-      for (auto successor : function.blocks[i].successors) {
-        const auto &in = blocks.at(successor).liveIn;
-        block.liveOut.insert(in.begin(), in.end());
-      }
-      const auto oldSize = block.liveIn.size();
-      block.liveIn.insert(block.use.begin(), block.use.end());
-      for (auto reg : block.liveOut) {
-        if (!block.def.count(reg))
-          block.liveIn.insert(reg);
-      }
-      changed |= oldSize != block.liveIn.size();
+  // Propagate each newly live register once per incoming edge. A definition
+  // keeps the predecessor's live-out value from propagating to its entry.
+  while (!work.empty()) {
+    auto [i, id] = work.back();
+    work.pop_back();
+    for (auto pred : predecessors[i]) {
+      auto &block = blocks[pred];
+      if (block.liveOut.insert(id).second && !block.def.count(id) &&
+          block.liveIn.insert(id).second)
+        work.emplace_back(pred, id);
     }
-  } while (changed);
+  }
   return blocks;
 }
 
@@ -74,9 +75,9 @@ struct Interval {
   std::optional<PhysReg> reg;
   int32_t spillOffset = 0;
 
-  void extend(size_t start, size_t end) {
-    first = std::min(first, start);
-    last = std::max(last, end);
+  void extend(size_t position) {
+    first = std::min(first, position);
+    last = std::max(last, position);
   }
 };
 
@@ -117,18 +118,17 @@ void LinearScan::buildIntervals() {
     const auto &insts = function_.blocks[i].insts;
     const size_t end = block.start + std::max<size_t>(1, insts.size()) - 1;
     occupied_.resize(end + 1);
-    // A value that crosses a block boundary interferes throughout that block.
-    // This includes values carried by back-edges and edge-local phi copies.
-    for (const auto *set : {&block.liveIn, &block.liveOut}) {
-      for (auto id : *set) {
-        if (id >= physicalCount)
-          intervals_.at(id - physicalCount).extend(block.start, end);
-      }
-    }
+    // The instructions below supply the interior endpoints. A live-through
+    // value reaches both boundaries, including on back-edges and phi edges.
+    for (auto id : block.liveIn)
+      if (id >= physicalCount)
+        intervals_.at(id - physicalCount).extend(block.start);
 
     unsigned liveFixed = 0;
     for (auto id : block.liveOut) {
-      if (id < physicalCount)
+      if (id >= physicalCount)
+        intervals_.at(id - physicalCount).extend(end);
+      else
         liveFixed |= bit(static_cast<PhysReg>(id));
     }
     occupied_[end] = liveFixed;
@@ -139,7 +139,7 @@ void LinearScan::buildIntervals() {
       for (const auto *regs : {&uses, &defs}) {
         for (auto reg : *regs) {
           if (reg.isVirtual)
-            intervals_.at(reg.id).extend(position, position);
+            intervals_.at(reg.id).extend(position);
         }
       }
       const unsigned read = fixedRegisters(uses);
@@ -197,9 +197,21 @@ void LinearScan::assignRegisters() {
     }
   }
 
+  using SpillSlot = std::pair<size_t, int32_t>; // Last use and frame offset.
+  std::priority_queue<SpillSlot, std::vector<SpillSlot>,
+                      std::greater<SpillSlot>>
+      spillSlots;
   for (auto *interval : order) {
     if (!interval->reg) {
-      interval->spillOffset = function_.allocateStack(4).value;
+      // Both endpoints are inclusive. Values used or defined by the same
+      // instruction must keep distinct homes during scratch rewriting.
+      if (!spillSlots.empty() && spillSlots.top().first < interval->first) {
+        interval->spillOffset = spillSlots.top().second;
+        spillSlots.pop();
+      } else {
+        interval->spillOffset = function_.allocateStack(4).value;
+      }
+      spillSlots.emplace(interval->last, interval->spillOffset);
       continue;
     }
     for (size_t pos = interval->first; pos <= interval->last; ++pos)
