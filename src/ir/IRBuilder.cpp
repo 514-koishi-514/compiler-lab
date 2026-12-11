@@ -1,0 +1,85 @@
+#include "IRBuilder.h"
+#include <stdexcept>
+
+namespace sysy::ir {
+
+BasicBlock &IRBuilder::block() const {
+  if (!insertBlock_)
+    throw std::logic_error("builder has no insertion point");
+  return *insertBlock_;
+}
+
+std::string IRBuilder::nextName() const {
+  return block().getParent()->nextValueName();
+}
+
+AllocaInst *IRBuilder::createEntryAlloca(Function *fn, Type *ty) {
+  if (!fn || !fn->getEntryBlock())
+    throw std::logic_error("alloca requires an entry block");
+  return static_cast<AllocaInst *>(fn->getEntryBlock()->insertFront(
+      std::make_unique<AllocaInst>(ctx_, ty, fn->nextValueName())));
+}
+
+AllocaInst *IRBuilder::createAlloca(Type *ty) {
+  return createEntryAlloca(block().getParent(), ty);
+}
+
+LoadInst *IRBuilder::createLoad(Value *ptr) {
+  return append<LoadInst>(ptr, nextName());
+}
+
+StoreInst *IRBuilder::createStore(Value *value, Value *ptr) {
+  return append<StoreInst>(ctx_, value, ptr);
+}
+
+BinaryInst *IRBuilder::createBinary(OpCode op, Value *lhs, Value *rhs) {
+  return append<BinaryInst>(op, lhs, rhs, nextName());
+}
+
+ICmpInst *IRBuilder::createICmp(ICmpPred pred, Value *lhs, Value *rhs) {
+  return append<ICmpInst>(ctx_, pred, lhs, rhs, nextName());
+}
+
+ZExtInst *IRBuilder::createZExt(Value *value) {
+  return append<ZExtInst>(ctx_, value, nextName());
+}
+
+GetElementPtrInst *IRBuilder::createGEP(Value *base,
+                                        const std::vector<Value *> &indices) {
+  return append<GetElementPtrInst>(ctx_, base, indices, nextName());
+}
+
+BranchInst *IRBuilder::createBr(BasicBlock *target) {
+  return append<BranchInst>(ctx_, target);
+}
+
+BranchInst *IRBuilder::createCondBr(Value *cond, BasicBlock *yes,
+                                    BasicBlock *no) {
+  return append<BranchInst>(ctx_, cond, yes, no);
+}
+
+CallInst *IRBuilder::createCall(Function *callee,
+                                const std::vector<Value *> &args) {
+  if (!callee)
+    throw std::invalid_argument("missing callee");
+  return append<CallInst>(
+      callee, args,
+      callee->getFunctionType()->getReturnType()->isVoid() ? "" : nextName());
+}
+
+ReturnInst *IRBuilder::createRet(Value *value) {
+  if (!value || value->getType()->isVoid())
+    throw std::invalid_argument("missing return value");
+  return append<ReturnInst>(ctx_, value);
+}
+
+ReturnInst *IRBuilder::createRetVoid() {
+  return append<ReturnInst>(ctx_);
+}
+
+PhiInst *IRBuilder::createPhi(Type *type) {
+  return static_cast<PhiInst *>(
+      block().insertFront(std::make_unique<PhiInst>(type, nextName())));
+}
+
+} // namespace sysy::ir
