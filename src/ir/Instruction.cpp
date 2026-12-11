@@ -195,6 +195,27 @@ BranchInst::BranchInst(IRContext &ctx, Value *cond, BasicBlock *yes,
   addOperand(cond);
 }
 
+// Discard one CFG edge and its matching phi operands, even for parallel edges.
+void BranchInst::takeSuccessor(size_t index) {
+  if (!isConditional() || index > 1 || !getParent())
+    throw std::logic_error("expected attached conditional branch");
+  auto *dropped = targets_[1 - index];
+  for (auto &inst : dropped->getInstructions()) {
+    auto *phi = dynamic_cast<PhiInst *>(inst.get());
+    if (!phi)
+      break;
+    for (size_t i = 0; i < phi->getNumIncoming(); ++i) {
+      if (phi->getIncomingBlock(i) == getParent()) {
+        phi->removeIncoming(i);
+        break;
+      }
+    }
+  }
+  auto *taken = targets_[index];
+  targets_.assign(1, taken);
+  dropAllReferences();
+}
+
 void BranchInst::replaceSuccessor(BasicBlock *oldBB, BasicBlock *newBB) {
   if (!newBB || (getParent() && newBB->getParent() != getParent()->getParent()))
     throw std::invalid_argument("invalid successor");
@@ -273,12 +294,15 @@ void PhiInst::addIncoming(Value *value, BasicBlock *block) {
   }
 }
 
+void PhiInst::removeIncoming(size_t index) {
+  eraseOperand(index);
+  blocks_.erase(blocks_.begin() + index);
+}
+
 void PhiInst::removeIncomingBlock(BasicBlock *block) {
   for (size_t i = blocks_.size(); i > 0; --i)
-    if (blocks_[i - 1] == block) {
-      eraseOperand(i - 1);
-      blocks_.erase(blocks_.begin() + i - 1);
-    }
+    if (blocks_[i - 1] == block)
+      removeIncoming(i - 1);
 }
 
 void PhiInst::print(std::ostream &os) const {

@@ -101,6 +101,7 @@ public:
              BasicBlock *falseTarget);
   bool isConditional() const { return targets_.size() == 2; }
   const std::vector<BasicBlock *> &getSuccessors() const { return targets_; }
+  void takeSuccessor(size_t index);
   void replaceSuccessor(BasicBlock *oldBB, BasicBlock *newBB);
   void print(std::ostream &os) const override;
 
@@ -128,6 +129,7 @@ class PhiInst final : public Instruction {
 public:
   PhiInst(Type *type, std::string name);
   void addIncoming(Value *value, BasicBlock *block);
+  void removeIncoming(size_t index);
   void removeIncomingBlock(BasicBlock *block);
   size_t getNumIncoming() const { return blocks_.size(); }
   Value *getIncomingValue(size_t i) const { return getOperand(i); }

@@ -21,6 +21,7 @@ public:
   }
   bool isDeclaration() const { return blocks_.empty(); }
   BasicBlock *createBasicBlock(const std::string &hint = "");
+  void eraseBasicBlock(BasicBlock *block);
   BasicBlock *getEntryBlock() const {
     return blocks_.empty() ? nullptr : blocks_.front().get();
   }

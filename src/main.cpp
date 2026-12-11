@@ -3,6 +3,7 @@
 #include <iostream>
 #include <string>
 #include "frontend/IRGenVisitor.h"
+#include "opt/PassManager.h"
 
 int main(int argc, char *argv[]) {
   if (argc < 2 || argv[1][0] == '-') {
@@ -51,6 +52,7 @@ int main(int argc, char *argv[]) {
       sysy::ir::Module module;
       sysy::frontend::IRGenVisitor visitor(module);
       visitor.visitCompUnit(program);
+      sysy::opt::PassManager::createDefaultPipeline().run(module);
       std::ofstream output(llvmPath);
       module.print(output);
       output.close();
