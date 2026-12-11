@@ -1,5 +1,8 @@
+#include "SysYLexer.h"
+#include <fstream>
 #include <iostream>
 #include <string>
+#include "frontend/IRGenVisitor.h"
 
 int main(int argc, char *argv[]) {
   if (argc < 2 || argv[1][0] == '-') {
@@ -33,7 +36,34 @@ int main(int argc, char *argv[]) {
     return 1;
   }
 
-  // TODO: Compile inputPath and write the requested outputs.
-  std::cerr << "Compilation is not implemented yet: " << inputPath << '\n';
-  return 1;
+  try {
+    if (!llvmPath.empty()) {
+      std::ifstream source(inputPath);
+      if (!source)
+        throw std::runtime_error("cannot open input: " + inputPath);
+      antlr4::ANTLRInputStream input(source);
+      SysYLexer lexer(&input);
+      antlr4::CommonTokenStream tokens(&lexer);
+      SysYParser parser(&tokens);
+      auto *program = parser.compUnit();
+      if (lexer.getNumberOfSyntaxErrors() || parser.getNumberOfSyntaxErrors())
+        return 1;
+      sysy::ir::Module module;
+      sysy::frontend::IRGenVisitor visitor(module);
+      visitor.visitCompUnit(program);
+      std::ofstream output(llvmPath);
+      module.print(output);
+      output.close();
+      if (!output)
+        throw std::runtime_error("cannot write output: " + llvmPath);
+    }
+    if (!asmPath.empty()) {
+      std::cerr << "-S requires the Lab 2 assembly backend.\n";
+      return 1;
+    }
+    return 0;
+  } catch (const std::exception &error) {
+    std::cerr << "compiler: " << error.what() << '\n';
+    return 1;
+  }
 }
