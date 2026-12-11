@@ -21,6 +21,8 @@ struct MReg {
   }
 };
 
+bool isAddressScale(uint32_t scale);
+
 enum class OperandKind {
   PhysicalReg,
   VirtualReg,
@@ -50,7 +52,8 @@ struct MOperand {
                       std::optional<MReg> index = {}, int scale = 1);
   static MOperand label(std::string name);
   static MOperand globalAddr(std::string name);
-  static MOperand globalMem(std::string name);
+  static MOperand globalMem(std::string name, int32_t disp = 0,
+                            std::optional<MReg> index = {}, int scale = 1);
   bool isReg() const;
   bool isMemory() const;
   bool operator==(const MOperand &other) const;

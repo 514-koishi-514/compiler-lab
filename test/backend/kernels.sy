@@ -1,0 +1,203 @@
+int left[192][192], right[192][192];
+int matrix() {
+  int s = getint(), i = 0, j, k, x, t = 0;
+  while (i < 192) {
+    j = 0;
+    while (j < 192) {
+      left[i][j] = (s + i + j) % 17;
+      right[i][j] = (s + i - j) % 23;
+      j = j + 1;
+    }
+    i = i + 1;
+  }
+  while (t < 5) {
+    i = 0;
+    while (i < 192) {
+      j = 0;
+      while (j < 192) {
+        x = 0;
+        k = 0;
+        while (k < 192) {
+          x = x + left[i][k] * right[k][j];
+          k = k + 1;
+        }
+        s = (s + x) % 1000000007;
+        j = j + 1;
+      }
+      i = i + 1;
+    }
+    t = t + 1;
+  }
+  putint(s);
+  return 0;
+}
+
+int modulo() {
+  int x = getint(), y = 7, i = 0;
+  while (i < 9000000) {
+    x = (x + y) % 998244353;
+    y = (y + x / 10) % 1000000007;
+    i = i + 1;
+  }
+  putint(x);
+  putint(y);
+  return 0;
+}
+
+int work(int a, int b, int c, int d, int e, int f, int g, int h, int p, int q) {
+  int i = 0, x = a, y = b, z = c, j;
+  while (i < 12000) {
+    j = 0;
+    while (j < 800) {
+      x = (x + y) % 65536;
+      y = (y + z) % 65536;
+      z = (z + x) % 65536;
+      j = j + 1;
+    }
+    x = x + (d + e + f + g + h + p + q + i) % 7;
+    i = i + 1;
+  }
+  return x + y + z;
+}
+int pressure() {
+  int s = getint();
+  putint(work(s, 2, 3, 4, s + 1, 6, 7, s + 2, 9, s + 3));
+  return 0;
+}
+
+int composite[1500001];
+int sieve() {
+  int n = getint() + 1499980, i = 2, x = 0, j;
+  while (i <= n) {
+    if (!composite[i]) {
+      x = x + 1;
+      j = i + i;
+      while (j <= n) {
+        composite[j] = 1;
+        j = j + i;
+      }
+    }
+    i = i + 1;
+  }
+  putint(x);
+  return 0;
+}
+
+int values[6400];
+int insertion_sort() {
+  int x = getint(), i = 0, j, t;
+  while (i < 6400) {
+    x = (x * 127 + 59) % 65521;
+    values[i] = x;
+    i = i + 1;
+  }
+  i = 1;
+  while (i < 6400) {
+    t = values[i];
+    j = i;
+    while (j > 0 && values[j - 1] > t) {
+      values[j] = values[j - 1];
+      j = j - 1;
+    }
+    values[j] = t;
+    i = i + 1;
+  }
+  putint(values[3200]);
+  return 0;
+}
+
+int grid[801][801];
+int dynamic_programming() {
+  int t = 0, i, j, x = getint();
+  while (t < 18) {
+    i = 1;
+    while (i <= 800) {
+      j = 1;
+      while (j <= 800) {
+        grid[i][j] = (grid[i - 1][j] + grid[i][j - 1] + x) % 10000019;
+        j = j + 1;
+      }
+      i = i + 1;
+    }
+    x = grid[800][800];
+    t = t + 1;
+  }
+  putint(x);
+  return 0;
+}
+
+int factor() {
+  int i = getint(), s = 0, n, k;
+  while (i < 180000) {
+    n = i;
+    k = 2;
+    while (k * k <= n) {
+      while (n % k == 0) {
+        s = s + k;
+        n = n / k;
+      }
+      k = k + 1;
+    }
+    s = (s + n) % 10000019;
+    i = i + 1;
+  }
+  putint(s);
+  return 0;
+}
+
+int real[32768], imag[32768];
+int butterfly() {
+  int s = getint(), i = 0, j, h, k, t, x, y, r = 0;
+  while (i < 32768) {
+    s = (s * 11 + 19) % 32003;
+    real[i] = s;
+    imag[i] = i % 97;
+    i = i + 1;
+  }
+  while (r < 18) {
+    h = 1;
+    while (h < 32768) {
+      i = 0;
+      while (i < 32768) {
+        j = 0;
+        while (j < h) {
+          k = i + j;
+          t = k + h;
+          x = real[t] - imag[t];
+          y = real[t] + imag[t];
+          real[t] = (real[k] - x) % 32003;
+          imag[t] = (imag[k] - y) % 32003;
+          real[k] = (real[k] + x) % 32003;
+          imag[k] = (imag[k] + y) % 32003;
+          j = j + 1;
+        }
+        i = i + h + h;
+      }
+      h = h * 2;
+    }
+    r = r + 1;
+  }
+  putint(real[321] + imag[757]);
+  return 0;
+}
+
+int main() {
+  int mode = getint();
+  if (mode == 0)
+    return matrix();
+  if (mode == 1)
+    return modulo();
+  if (mode == 2)
+    return pressure();
+  if (mode == 3)
+    return sieve();
+  if (mode == 4)
+    return insertion_sort();
+  if (mode == 5)
+    return dynamic_programming();
+  if (mode == 6)
+    return factor();
+  if (mode == 7)
+    return butterfly();
+  return 1;
+}

@@ -16,7 +16,7 @@ std::string symbol(const ir::Function &function) {
 
 struct FunctionInfo {
   std::vector<const ir::Function *> callees;
-  std::vector<const ir::AllocaInst *> largeArrays;
+  std::vector<const ir::AllocaInst *> staticCandidates;
 };
 using CallGraph = std::unordered_map<const ir::Function *, FunctionInfo>;
 using StaticArrays = std::unordered_map<const ir::Instruction *, std::string>;
@@ -38,11 +38,13 @@ bool callsItself(const ir::Function *function, const CallGraph &graph) {
 }
 
 StaticArrays allocateStaticArrays(const ir::Module &module, MModule &result) {
+  constexpr size_t arrayStackBudget = 65536;
   CallGraph graph;
   for (const auto &function : module.getFunctions()) {
     if (function->isDeclaration())
       continue;
     auto &info = graph[function.get()];
+    size_t stackArrayBytes = 0;
     for (const auto &block : function->getBlocks()) {
       for (const auto &inst : block->getInstructions()) {
         if (const auto *call = dynamic_cast<const ir::CallInst *>(inst.get())) {
@@ -51,8 +53,13 @@ StaticArrays allocateStaticArrays(const ir::Module &module, MModule &result) {
         } else if (const auto *alloc =
                        dynamic_cast<const ir::AllocaInst *>(inst.get())) {
           const auto *type = alloc->getAllocatedType();
-          if (type->isArray() && type->sizeInBytes() >= 65536)
-            info.largeArrays.push_back(alloc);
+          if (type->isArray()) {
+            const size_t bytes = type->sizeInBytes();
+            if (bytes >= arrayStackBudget - stackArrayBytes)
+              info.staticCandidates.push_back(alloc);
+            else
+              stackArrayBytes += bytes;
+          }
         }
       }
     }
@@ -62,7 +69,7 @@ StaticArrays allocateStaticArrays(const ir::Module &module, MModule &result) {
   for (const auto &function : module.getFunctions()) {
     if (function->isDeclaration())
       continue;
-    const auto &arrays = graph.at(function.get()).largeArrays;
+    const auto &arrays = graph.at(function.get()).staticCandidates;
     if (arrays.empty() || callsItself(function.get(), graph))
       continue;
     // A single activation owns each object. Its IR initializer still runs on
@@ -96,8 +103,7 @@ int32_t displacement(uint32_t word) {
   return -1 - static_cast<int32_t>(UINT32_MAX - word);
 }
 
-// Returns a nonzero shift for powers of two greater than one. GEP strides
-// are unsigned 32-bit values, while binary instruction immediates are signed.
+// Returns a nonzero shift for powers of two greater than one.
 int powerOfTwoShift(int64_t value) {
   if (value <= 1 || (value & (value - 1)) != 0)
     return 0;
@@ -241,10 +247,10 @@ private:
       return MOperand::imm(0);
     if (const auto *global = dynamic_cast<const ir::GlobalVariable *>(v))
       return MOperand::globalAddr(global->getName());
-    auto it = registers_.find(v);
-    if (it != registers_.end())
+    auto it = operands_.find(v);
+    if (it != operands_.end())
       return it->second;
-    return registers_.emplace(v, out_.newVReg()).first->second;
+    return operands_.emplace(v, out_.newVReg()).first->second;
   }
 
   MOperand inRegister(MOperand src) {
@@ -256,6 +262,9 @@ private:
   }
 
   MOperand memory(const ir::Value *ptr) {
+    auto folded = foldedAddresses_.find(ptr);
+    if (folded != foldedAddresses_.end())
+      return folded->second;
     if (const auto *global = dynamic_cast<const ir::GlobalVariable *>(ptr))
       return MOperand::globalMem(global->getName());
     return MOperand::mem(inRegister(value(ptr)).reg);
@@ -321,34 +330,70 @@ private:
       emit(MOpcode::Imul, {dst, rhs});
   }
 
+  bool foldsIntoMemory(const ir::GetElementPtrInst &gep) const {
+    if (gep.getUsers().size() != 1)
+      return false;
+    auto *user = dynamic_cast<const ir::Instruction *>(*gep.getUsers().begin());
+    return user && user->getParent() == gep.getParent() &&
+           (user->getOpCode() == ir::OpCode::Load ||
+            (user->getOpCode() == ir::OpCode::Store &&
+             user->getOperand(1) == &gep));
+  }
+
   void lowerGEP(const ir::GetElementPtrInst &gep) {
-    const auto dst = value(&gep);
-    emit(MOpcode::Mov, {dst, value(gep.getOperand(0))});
+    auto base = value(gep.getOperand(0));
     ir::Type *element = gep.getSourceElementType();
     uint32_t offset = 0;
+    std::optional<MReg> index;
+    int scale = 1;
+    auto address = [&] {
+      return MOperand::mem(inRegister(base).reg, displacement(offset), index,
+                           scale);
+    };
     for (size_t i = 1; i < gep.getNumOperands(); ++i) {
       if (i > 1)
         element = static_cast<ir::ArrayType *>(element)->getElementType();
       auto stride = static_cast<uint32_t>(element->sizeInBytes());
-      auto index = value(gep.getOperand(i));
-      if (index.kind == OperandKind::Imm32) {
-        offset += static_cast<uint32_t>(index.value) * stride;
+      auto term = value(gep.getOperand(i));
+      if (term.kind == OperandKind::Imm32) {
+        offset += static_cast<uint32_t>(term.value) * stride;
         continue;
       }
-      if (stride != 1) {
+      // One scaled index fits in an x86 memory operand. Materialize the
+      // accumulated address only when another dynamic dimension needs it.
+      if (index) {
+        auto partial = out_.newVReg();
+        emit(MOpcode::Lea, {partial, address()});
+        base = partial;
+        offset = 0;
+      }
+      if (isAddressScale(stride)) {
+        index = term.reg;
+        scale = static_cast<int>(stride);
+      } else {
         auto scaled = out_.newVReg();
-        emit(MOpcode::Mov, {scaled, index});
         if (int shift = powerOfTwoShift(stride)) {
+          emit(MOpcode::Mov, {scaled, term});
           emit(MOpcode::Shl, {scaled, MOperand::imm(shift)});
         } else {
-          emit(MOpcode::Imul, {scaled, MOperand::imm(displacement(stride))});
+          emit(MOpcode::Imul,
+               {scaled, term, MOperand::imm(displacement(stride))});
         }
-        index = scaled;
+        index = scaled.reg;
+        scale = 1;
       }
-      emit(MOpcode::Add, {dst, index});
     }
-    if (offset)
-      emit(MOpcode::Add, {dst, MOperand::imm(displacement(offset))});
+    if (foldsIntoMemory(gep)) {
+      auto operand = base.kind == OperandKind::GlobalAddr
+                         ? MOperand::globalMem(
+                               base.symbol, displacement(offset), index, scale)
+                         : address();
+      foldedAddresses_.emplace(&gep, std::move(operand));
+    } else if (!index && !offset) {
+      emit(MOpcode::Mov, {value(&gep), base});
+    } else {
+      emit(MOpcode::Lea, {value(&gep), address()});
+    }
   }
 
   void compare(const ir::ICmpInst &cmp) {
@@ -374,8 +419,7 @@ private:
     case ir::OpCode::Alloca: {
       auto object = staticArrays_.find(&inst);
       if (object != staticArrays_.end()) {
-        emit(MOpcode::Mov,
-             {value(&inst), MOperand::globalAddr(object->second)});
+        operands_.emplace(&inst, MOperand::globalAddr(object->second));
         break;
       }
       const auto *type =
@@ -488,7 +532,8 @@ private:
   const StaticArrays &staticArrays_;
   std::string labelPrefix_;
   std::unordered_map<const ir::BasicBlock *, size_t> blocks_;
-  std::unordered_map<const ir::Value *, MOperand> registers_;
+  std::unordered_map<const ir::Value *, MOperand> operands_;
+  std::unordered_map<const ir::Value *, MOperand> foldedAddresses_;
   size_t current_ = 0;
 };
 } // namespace

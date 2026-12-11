@@ -253,9 +253,9 @@ void rewriteRegisters(MInst &inst, F replace) {
         operand.kind = OperandKind::PhysicalReg;
     } else if (operand.kind == OperandKind::Mem) {
       operand.reg = replace(operand.reg);
-      if (operand.index)
-        operand.index = replace(*operand.index);
     }
+    if (operand.index)
+      operand.index = replace(*operand.index);
   }
 }
 

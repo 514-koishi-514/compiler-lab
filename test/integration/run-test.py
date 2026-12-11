@@ -12,7 +12,7 @@ RESOURCES = ROOT / "test" / "resources"
 
 
 def normalize_lines(content):
-    lines = [line.rstrip() for line in content.splitlines()]
+    lines = [line.rstrip() for line in content.decode(errors="surrogateescape").splitlines()]
     while lines and not lines[-1]:
         lines.pop()
     return lines
@@ -35,17 +35,18 @@ def run_case(case, artifacts, args):
                         "-Wno-override-module", "-o", executable], 20)
 
     input_file = case.with_suffix(".in")
-    inputs = input_file.read_text() if input_file.exists() else ""
+    # getch and putch expose bytes, including CR and non-UTF-8 values.
+    inputs = input_file.read_bytes() if input_file.exists() else b""
     result = subprocess.run([executable], input=inputs, capture_output=True,
-                            text=True, timeout=60)
+                            timeout=60)
     if result.returncode < 0:
         raise RuntimeError(f"Program terminated by signal {-result.returncode}\n"
-                           f"{result.stderr.strip()}")
+                           f"{result.stderr.decode(errors='replace').strip()}")
     output = result.stdout
-    if output and not output.endswith("\n"):
-        output += "\n"
-    actual = normalize_lines(output + str(result.returncode))
-    expected = normalize_lines(case.with_suffix(".out").read_text())
+    if output and not output.endswith(b"\n"):
+        output += b"\n"
+    actual = normalize_lines(output + str(result.returncode).encode())
+    expected = normalize_lines(case.with_suffix(".out").read_bytes())
     if actual != expected:
         raise RuntimeError(f"expected {expected!r}, got {actual!r}")
 

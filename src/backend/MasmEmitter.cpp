@@ -3,6 +3,7 @@
 #include <array>
 #include <ostream>
 #include <stdexcept>
+#include <string_view>
 
 namespace sysy::backend {
 namespace {
@@ -29,9 +30,9 @@ const char *mnemonic(MOpcode op) {
   return names.at(static_cast<size_t>(op));
 }
 
-void writeMemory(std::ostream &out, MReg base, int64_t displacement,
+void writeMemory(std::ostream &out, std::string_view base, int64_t displacement,
                  std::optional<MReg> index = {}, int scale = 1) {
-  out << '[' << name(base);
+  out << '[' << base;
   if (index) {
     out << " + " << name(*index);
     if (scale != 1)
@@ -60,11 +61,12 @@ void writeOperand(std::ostream &out, const MOperand &operand, int savedBytes,
     int64_t offset = operand.value;
     if (offset < 0)
       offset -= savedBytes;
-    writeMemory(out, MReg::phys(PhysReg::EBP), offset);
+    writeMemory(out, "ebp", offset);
     break;
   }
   case OperandKind::Mem:
-    writeMemory(out, operand.reg, operand.value, operand.index, operand.scale);
+    writeMemory(out, name(operand.reg), operand.value, operand.index,
+                operand.scale);
     break;
   case OperandKind::Label:
     out << operand.symbol;
@@ -73,7 +75,8 @@ void writeOperand(std::ostream &out, const MOperand &operand, int savedBytes,
     out << "OFFSET " << operand.symbol;
     break;
   case OperandKind::GlobalMem:
-    out << '[' << operand.symbol << ']';
+    writeMemory(out, operand.symbol, operand.value, operand.index,
+                operand.scale);
     break;
   }
 }
@@ -103,7 +106,7 @@ void writePrologue(std::ostream &out, const MFunction &function,
 void writeEpilogue(std::ostream &out, const MFunction &function,
                    int savedBytes) {
   out << "  lea esp, ";
-  writeMemory(out, MReg::phys(PhysReg::EBP), -savedBytes);
+  writeMemory(out, "ebp", -savedBytes);
   out << '\n';
   for (auto it = function.savedRegs.rbegin(); it != function.savedRegs.rend();
        ++it)

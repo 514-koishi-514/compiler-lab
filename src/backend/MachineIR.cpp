@@ -25,9 +25,13 @@ MOperand MOperand::stack(int32_t offset) {
   return result;
 }
 
+bool isAddressScale(uint32_t scale) {
+  return scale == 1 || scale == 2 || scale == 4 || scale == 8;
+}
+
 MOperand MOperand::mem(MReg base, int32_t disp, std::optional<MReg> index,
                        int scale) {
-  if (scale != 1 && scale != 2 && scale != 4)
+  if (!isAddressScale(scale))
     throw std::invalid_argument("invalid memory index scale");
   return {OperandKind::Mem, base, index, scale, disp};
 }
@@ -44,8 +48,11 @@ MOperand MOperand::globalAddr(std::string name) {
   return result;
 }
 
-MOperand MOperand::globalMem(std::string name) {
-  MOperand result{OperandKind::GlobalMem};
+MOperand MOperand::globalMem(std::string name, int32_t disp,
+                             std::optional<MReg> index, int scale) {
+  if (!isAddressScale(scale))
+    throw std::invalid_argument("invalid memory index scale");
+  MOperand result{OperandKind::GlobalMem, {}, index, scale, disp};
   result.symbol = std::move(name);
   return result;
 }
