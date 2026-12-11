@@ -5,7 +5,6 @@
 ![LLVM](https://img.shields.io/badge/LLVM%2FClang-14+-262D3A?logo=llvm&logoColor=white)
 ![UASM](https://img.shields.io/badge/UASM-2.57-5C5C5C)
 ![Python](https://img.shields.io/badge/Python-3.8+-3776AB?logo=python&logoColor=white)
-![Tests](https://img.shields.io/badge/tests-100%2F100%20passing-4c1)
 
 2026 秋《汇编与编译原理》期末大作业：基于 C++17 与 ANTLR4 实现的 **SysY → LLVM IR → 32 位 x86 MASM 汇编** 编译器。
 
