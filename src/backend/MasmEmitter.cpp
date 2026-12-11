@@ -22,9 +22,9 @@ const char *suffix(Cond condition) {
 
 const char *mnemonic(MOpcode op) {
   static constexpr std::array names = {
-      "mov", "lea",  "add", "sub",  "imul", "cdq", "idiv",  "neg",
-      "xor", "shl",  "sar", "cmp",  "test", "set", "movzx", "jmp",
-      "j",   "push", "pop", "call", "ret",  ";"};
+      "mov", "lea", "add",  "sub", "imul", "cdq",  "idiv", "neg",
+      "xor", "shl", "shr",  "sar", "cmp",  "test", "set",  "movzx",
+      "jmp", "j",   "push", "pop", "call", "ret",  ";"};
   static_assert(names.size() == static_cast<size_t>(MOpcode::Comment) + 1);
   return names.at(static_cast<size_t>(op));
 }
@@ -78,22 +78,26 @@ void writeOperand(std::ostream &out, const MOperand &operand, int savedBytes,
   }
 }
 
-void writePrologue(std::ostream &out, const MFunction &function) {
+void writePrologue(std::ostream &out, const MFunction &function,
+                   int savedBytes) {
   out << function.name << ":\n  push ebp\n  mov ebp, esp\n";
   for (PhysReg reg : function.savedRegs)
     out << "  push " << name(MReg::phys(reg)) << '\n';
 
   constexpr int pageSize = 4096;
-  if (function.frameSize >= pageSize) {
+  if (int pages = function.frameSize / pageSize) {
     // EAX is caller-saved and incoming arguments still reside above EBP.
     // Touch each page before advancing past the Windows stack guard.
     std::string probe = "L_probe_" + function.name;
-    out << "  mov eax, " << function.frameSize / pageSize << '\n'
+    out << "  mov eax, " << pages << '\n'
         << probe << ":\n  sub esp, 4096\n  test DWORD PTR [esp], eax\n"
         << "  dec eax\n  jnz " << probe << '\n';
   }
-  if (int tail = function.frameSize % pageSize)
+  if (int tail = function.frameSize % pageSize) {
     out << "  sub esp, " << tail << '\n';
+    if (function.frameSize >= pageSize - savedBytes)
+      out << "  test DWORD PTR [esp], eax\n";
+  }
 }
 
 void writeEpilogue(std::ostream &out, const MFunction &function,
@@ -108,8 +112,8 @@ void writeEpilogue(std::ostream &out, const MFunction &function,
 }
 
 void writeFunction(std::ostream &out, const MFunction &function) {
-  writePrologue(out, function);
   const int savedBytes = static_cast<int>(function.savedRegs.size()) * 4;
+  writePrologue(out, function, savedBytes);
   for (const auto &block : function.blocks) {
     out << block.label << ":\n";
     for (const auto &inst : block.insts) {

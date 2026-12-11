@@ -122,7 +122,8 @@ def run_case(case, artifacts, args, tools, runtime):
         executable = artifacts / f"{case.stem}.exe"
         run_stage("COFF entry rename", [tools.objcopy, "--redefine-sym",
                                         "_main=_bagel$entry", coff, obj], artifacts)
-        run_stage("Linker", [tools.gcc, obj, runtime, "-o", executable], artifacts)
+        run_stage("Linker", [tools.gcc, "-static", "-Xlinker", "--stack", "-Xlinker",
+                             "16777216,16777216", obj, runtime, "-o", executable], artifacts)
 
     command = [tools.runner, executable] if tools.runner else [executable]
     input_file = case.with_suffix(".in")

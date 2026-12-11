@@ -67,6 +67,7 @@ enum class MOpcode {
   Neg,
   Xor,
   Shl,
+  Shr,
   Sar,
   Cmp,
   Test,

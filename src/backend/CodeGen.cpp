@@ -1,6 +1,7 @@
 #include "CodeGen.h"
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include "ir/Module.h"
 
@@ -11,6 +12,69 @@ std::string symbol(const ir::Function &function) {
   if (function.isDeclaration() || function.getName() == "main")
     return "_" + function.getName();
   return function.getName();
+}
+
+struct FunctionInfo {
+  std::vector<const ir::Function *> callees;
+  std::vector<const ir::AllocaInst *> largeArrays;
+};
+using CallGraph = std::unordered_map<const ir::Function *, FunctionInfo>;
+using StaticArrays = std::unordered_map<const ir::Instruction *, std::string>;
+
+bool callsItself(const ir::Function *function, const CallGraph &graph) {
+  auto pending = graph.at(function).callees;
+  std::unordered_set<const ir::Function *> visited;
+  while (!pending.empty()) {
+    const auto *callee = pending.back();
+    pending.pop_back();
+    if (callee == function)
+      return true;
+    if (visited.insert(callee).second) {
+      const auto &next = graph.at(callee).callees;
+      pending.insert(pending.end(), next.begin(), next.end());
+    }
+  }
+  return false;
+}
+
+StaticArrays allocateStaticArrays(const ir::Module &module, MModule &result) {
+  CallGraph graph;
+  for (const auto &function : module.getFunctions()) {
+    if (function->isDeclaration())
+      continue;
+    auto &info = graph[function.get()];
+    for (const auto &block : function->getBlocks()) {
+      for (const auto &inst : block->getInstructions()) {
+        if (const auto *call = dynamic_cast<const ir::CallInst *>(inst.get())) {
+          if (!call->getCallee()->isDeclaration())
+            info.callees.push_back(call->getCallee());
+        } else if (const auto *alloc =
+                       dynamic_cast<const ir::AllocaInst *>(inst.get())) {
+          const auto *type = alloc->getAllocatedType();
+          if (type->isArray() && type->sizeInBytes() >= 65536)
+            info.largeArrays.push_back(alloc);
+        }
+      }
+    }
+  }
+
+  StaticArrays symbols;
+  for (const auto &function : module.getFunctions()) {
+    if (function->isDeclaration())
+      continue;
+    const auto &arrays = graph.at(function.get()).largeArrays;
+    if (arrays.empty() || callsItself(function.get(), graph))
+      continue;
+    // A single activation owns each object. Its IR initializer still runs on
+    // every entry to the source declaration.
+    for (const auto *alloc : arrays) {
+      const auto name = "s_" + std::to_string(symbols.size());
+      const auto bytes = alloc->getAllocatedType()->sizeInBytes();
+      result.globals.push_back({name, (bytes + 3) / 4});
+      symbols.emplace(alloc, name);
+    }
+  }
+  return symbols;
 }
 
 void flatten(const ir::Constant &value, std::vector<int32_t> &words) {
@@ -30,6 +94,19 @@ int32_t displacement(uint32_t word) {
   if (word <= INT32_MAX)
     return static_cast<int32_t>(word);
   return -1 - static_cast<int32_t>(UINT32_MAX - word);
+}
+
+// Returns a nonzero shift for powers of two greater than one. GEP strides
+// are unsigned 32-bit values, while binary instruction immediates are signed.
+int powerOfTwoShift(int64_t value) {
+  if (value <= 1 || (value & (value - 1)) != 0)
+    return 0;
+  int shift = 0;
+  while (value > 1) {
+    value >>= 1;
+    ++shift;
+  }
+  return shift;
 }
 
 const ir::ICmpInst *fusedComparison(const ir::BasicBlock &block) {
@@ -116,8 +193,11 @@ void emitCopies(MFunction &function, MBasicBlock &block,
 
 class FunctionLowering {
 public:
-  FunctionLowering(MFunction &out, size_t functionId)
-      : out_(out), labelPrefix_("L_f" + std::to_string(functionId) + "_b") {}
+  FunctionLowering(MFunction &out, size_t functionId,
+                   const StaticArrays &staticArrays)
+      : out_(out),
+        staticArrays_(staticArrays),
+        labelPrefix_("L_f" + std::to_string(functionId) + "_b") {}
 
   void run(const ir::Function &function) {
     for (const auto &block : function.getBlocks())
@@ -181,12 +261,43 @@ private:
     return MOperand::mem(inRegister(value(ptr)).reg);
   }
 
+  void lowerDivRemByPowerOfTwo(const MOperand &dst, const MOperand &lhs,
+                               int shift, bool remainder) {
+    // Adding 2^shift - 1 to a negative dividend makes SAR round toward zero.
+    const auto bias = out_.newVReg();
+    emit(MOpcode::Mov, {bias, lhs});
+    if (shift > 1)
+      emit(MOpcode::Sar, {bias, MOperand::imm(31)});
+    emit(MOpcode::Shr, {bias, MOperand::imm(32 - shift)});
+
+    const auto quotient = remainder ? out_.newVReg() : dst;
+    emit(MOpcode::Mov, {quotient, lhs});
+    emit(MOpcode::Add, {quotient, bias});
+    emit(MOpcode::Sar, {quotient, MOperand::imm(shift)});
+    if (remainder) {
+      const auto shifted = out_.newVReg();
+      emit(MOpcode::Mov, {shifted, quotient});
+      emit(MOpcode::Shl, {shifted, MOperand::imm(shift)});
+      emit(MOpcode::Mov, {dst, lhs});
+      emit(MOpcode::Sub, {dst, shifted});
+    }
+  }
+
   void lowerBinary(const ir::BinaryInst &binary) {
     const auto dst = value(&binary);
-    const auto lhs = value(binary.getOperand(0));
-    const auto rhs = value(binary.getOperand(1));
+    auto lhs = value(binary.getOperand(0));
+    auto rhs = value(binary.getOperand(1));
     const auto op = binary.getOpCode();
+    int shift = rhs.kind == OperandKind::Imm32 ? powerOfTwoShift(rhs.value) : 0;
+    if (op == ir::OpCode::Mul && !shift && lhs.kind == OperandKind::Imm32) {
+      std::swap(lhs, rhs);
+      shift = powerOfTwoShift(rhs.value);
+    }
     if (op == ir::OpCode::SDiv || op == ir::OpCode::SRem) {
+      if (shift) {
+        lowerDivRemByPowerOfTwo(dst, lhs, shift, op == ir::OpCode::SRem);
+        return;
+      }
       const auto eax = MOperand::physical(PhysReg::EAX);
       const auto ecx = MOperand::physical(PhysReg::ECX);
       emit(MOpcode::Mov, {eax, lhs});
@@ -204,6 +315,8 @@ private:
       emit(MOpcode::Add, {dst, rhs});
     else if (op == ir::OpCode::Sub)
       emit(MOpcode::Sub, {dst, rhs});
+    else if (shift)
+      emit(MOpcode::Shl, {dst, MOperand::imm(shift)});
     else
       emit(MOpcode::Imul, {dst, rhs});
   }
@@ -225,10 +338,7 @@ private:
       if (stride != 1) {
         auto scaled = out_.newVReg();
         emit(MOpcode::Mov, {scaled, index});
-        if (stride && (stride & (stride - 1)) == 0) {
-          int shift = 0;
-          while ((uint32_t{1} << shift) != stride)
-            ++shift;
+        if (int shift = powerOfTwoShift(stride)) {
           emit(MOpcode::Shl, {scaled, MOperand::imm(shift)});
         } else {
           emit(MOpcode::Imul, {scaled, MOperand::imm(displacement(stride))});
@@ -262,6 +372,12 @@ private:
   void lowerInstruction(const ir::Instruction &inst) {
     switch (inst.getOpCode()) {
     case ir::OpCode::Alloca: {
+      auto object = staticArrays_.find(&inst);
+      if (object != staticArrays_.end()) {
+        emit(MOpcode::Mov,
+             {value(&inst), MOperand::globalAddr(object->second)});
+        break;
+      }
       const auto *type =
           static_cast<const ir::AllocaInst &>(inst).getAllocatedType();
       emit(MOpcode::Lea,
@@ -369,6 +485,7 @@ private:
   }
 
   MFunction &out_;
+  const StaticArrays &staticArrays_;
   std::string labelPrefix_;
   std::unordered_map<const ir::BasicBlock *, size_t> blocks_;
   std::unordered_map<const ir::Value *, MOperand> registers_;
@@ -386,13 +503,15 @@ MModule CodeGen::lower(const ir::Module &module) {
     }
     result.globals.push_back(std::move(data));
   }
+  const auto staticArrays = allocateStaticArrays(module, result);
   for (const auto &function : module.getFunctions()) {
     if (function->isDeclaration()) {
       result.externs.push_back(symbol(*function));
     } else {
       const size_t id = result.functions.size();
       result.functions.push_back({symbol(*function)});
-      FunctionLowering(result.functions.back(), id).run(*function);
+      FunctionLowering(result.functions.back(), id, staticArrays)
+          .run(*function);
     }
   }
   return result;

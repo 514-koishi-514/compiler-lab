@@ -235,6 +235,7 @@ bool acceptsMemory(MOpcode op, size_t operand) {
   case MOpcode::Imul:
     return operand == 1;
   case MOpcode::Shl:
+  case MOpcode::Shr:
   case MOpcode::Sar:
   case MOpcode::Test:
     return operand == 0;

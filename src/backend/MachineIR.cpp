@@ -76,6 +76,7 @@ bool MInst::writesOperand(size_t i) const {
   case MOpcode::Neg:
   case MOpcode::Xor:
   case MOpcode::Shl:
+  case MOpcode::Shr:
   case MOpcode::Sar:
   case MOpcode::Movzx:
   case MOpcode::Pop:
@@ -96,6 +97,7 @@ bool MInst::readsOperand(size_t i) const {
   case MOpcode::Neg:
   case MOpcode::Xor:
   case MOpcode::Shl:
+  case MOpcode::Shr:
   case MOpcode::Sar:
   case MOpcode::Cmp:
   case MOpcode::Test:

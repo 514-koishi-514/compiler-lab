@@ -18,6 +18,7 @@ bool writesFlags(const MInst &inst) {
   case MOpcode::Call:
     return true;
   case MOpcode::Shl:
+  case MOpcode::Shr:
   case MOpcode::Sar:
     // A zero shift count preserves flags.
     return inst.operands[1].kind == OperandKind::Imm32 &&
