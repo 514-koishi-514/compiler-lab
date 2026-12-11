@@ -7,20 +7,20 @@
 ![Python](https://img.shields.io/badge/Python-3.8+-3776AB?logo=python&logoColor=white)
 ![Tests](https://img.shields.io/badge/tests-100%2F100%20passing-4c1)
 
-清华大学软件学院 2026 秋《汇编与编译原理》期末大作业：基于 C++17 与 ANTLR4 实现的 **SysY → LLVM IR → 32 位 x86 MASM 汇编** 完整编译器。
+2026 秋《汇编与编译原理》期末大作业：基于 C++17 与 ANTLR4 实现的 **SysY → LLVM IR → 32 位 x86 MASM 汇编** 编译器。
 
 ---
 
 ## 环境要求
 
 ### 1. 基础构建与 Lab 1（LLVM IR）
-- **OS**：Linux（推荐 Ubuntu 22.04，与 GradeScope 评测环境一致）
+- **OS**：Linux（推荐 Ubuntu 22.04）
 - **编译器与构建**：`g++` / `clang++`（支持 C++17）、`cmake >= 3.18`、`ninja-build`
 - **IR 校验与运行**：`clang-14`（或更高版本 `clang`）、`opt-14`（或 `opt`）、`python3`
 - **代码格式检查**：`clang-format-14`（遵循仓库 [.clang-format](.clang-format)）
 - **重新生成词法/语法分析器（可选）**：`java`（JDK 11+，配合自带 `lib/antlr-4.13.1-complete.jar`）
 
-Ubuntu 22.04 一键安装：
+Ubuntu 22.04 安装：
 ```bash
 sudo apt-get update
 sudo apt-get install -y build-essential cmake ninja-build clang-14 llvm-14 clang-format-14 python3
@@ -28,8 +28,8 @@ sudo apt-get install -y build-essential cmake ninja-build clang-14 llvm-14 clang
 
 ### 2. Lab 2（32 位 x86 MASM 汇编与运行）
 - **汇编器**：[UASM 2.57](https://github.com/Terraspace/UASM/releases/tag/v2.57r)（支持 `-coff` / `-elf`）
-- **运行方式（二选一）**：
-  - **GradeScope 同款（MinGW-w64 + Wine）**：`gcc-mingw-w64-i686`、`wine`、`wine32:i386`、`xvfb`
+- **运行方式**：
+  - **MinGW-w64 + Wine**：`gcc-mingw-w64-i686`、`wine`、`wine32:i386`、`xvfb`
   - **Linux 原生快速测试（ELF 模式）**：支持 32 位链接的 `gcc -m32`（`run-asm-test.py` 会先用 `uasm -coff` 校验 COFF 汇编语法，再用 `uasm -elf` + `gcc -m32` 原生执行）
 
 ---
@@ -119,12 +119,12 @@ python3 test/integration/run-asm-test.py --mode mingw-wine
 ### 代码格式检查与提交打包
 
 ```bash
-# 检查代码风格（未通过会在 OJ 额外扣 20 分）
+# 检查代码风格
 make format-check
 
-# 自动格式化（如系统命令名为 clang-format，可传 CLANG_FORMAT=clang-format）
+# 自动格式化
 make format
 
-# 打包 GradeScope 提交文件（生成 project.zip，包含 CMakeLists.txt、src/、grammar/）
+# 打包 GradeScope 提交文件
 make package
 ```
