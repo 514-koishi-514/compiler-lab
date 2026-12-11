@@ -1,0 +1,189 @@
+#include "MasmEmitter.h"
+#include "MachineIR.h"
+#include <array>
+#include <ostream>
+#include <stdexcept>
+
+namespace sysy::backend {
+namespace {
+
+const char *name(MReg reg) {
+  static constexpr std::array names = {"eax", "ecx", "edx", "ebx",
+                                       "esi", "edi", "ebp", "esp"};
+  if (reg.isVirtual)
+    throw std::logic_error("unallocated virtual register");
+  return names.at(reg.id);
+}
+
+const char *suffix(Cond condition) {
+  static constexpr std::array names = {"e", "ne", "l", "le", "g", "ge"};
+  return names.at(static_cast<size_t>(condition));
+}
+
+const char *mnemonic(MOpcode op) {
+  static constexpr std::array names = {
+      "mov", "lea",  "add", "sub",  "imul", "cdq", "idiv",  "neg",
+      "xor", "shl",  "sar", "cmp",  "test", "set", "movzx", "jmp",
+      "j",   "push", "pop", "call", "ret",  ";"};
+  static_assert(names.size() == static_cast<size_t>(MOpcode::Comment) + 1);
+  return names.at(static_cast<size_t>(op));
+}
+
+void writeMemory(std::ostream &out, MReg base, int64_t displacement,
+                 std::optional<MReg> index = {}, int scale = 1) {
+  out << '[' << name(base);
+  if (index) {
+    out << " + " << name(*index);
+    if (scale != 1)
+      out << '*' << scale;
+  }
+  if (displacement > 0)
+    out << " + " << displacement;
+  if (displacement < 0)
+    out << " - " << -displacement;
+  out << ']';
+}
+
+void writeOperand(std::ostream &out, const MOperand &operand, int savedBytes,
+                  bool addressOnly) {
+  if (operand.isMemory() && !addressOnly)
+    out << "DWORD PTR ";
+  switch (operand.kind) {
+  case OperandKind::VirtualReg:
+  case OperandKind::PhysicalReg:
+    out << name(operand.reg);
+    break;
+  case OperandKind::Imm32:
+    out << operand.value;
+    break;
+  case OperandKind::StackSlot: {
+    int64_t offset = operand.value;
+    if (offset < 0)
+      offset -= savedBytes;
+    writeMemory(out, MReg::phys(PhysReg::EBP), offset);
+    break;
+  }
+  case OperandKind::Mem:
+    writeMemory(out, operand.reg, operand.value, operand.index, operand.scale);
+    break;
+  case OperandKind::Label:
+    out << operand.symbol;
+    break;
+  case OperandKind::GlobalAddr:
+    out << "OFFSET " << operand.symbol;
+    break;
+  case OperandKind::GlobalMem:
+    out << '[' << operand.symbol << ']';
+    break;
+  }
+}
+
+void writePrologue(std::ostream &out, const MFunction &function) {
+  out << function.name << ":\n  push ebp\n  mov ebp, esp\n";
+  for (PhysReg reg : function.savedRegs)
+    out << "  push " << name(MReg::phys(reg)) << '\n';
+
+  constexpr int pageSize = 4096;
+  if (function.frameSize >= pageSize) {
+    // EAX is caller-saved and incoming arguments still reside above EBP.
+    // Touch each page before advancing past the Windows stack guard.
+    std::string probe = "L_probe_" + function.name;
+    out << "  mov eax, " << function.frameSize / pageSize << '\n'
+        << probe << ":\n  sub esp, 4096\n  test DWORD PTR [esp], eax\n"
+        << "  dec eax\n  jnz " << probe << '\n';
+  }
+  if (int tail = function.frameSize % pageSize)
+    out << "  sub esp, " << tail << '\n';
+}
+
+void writeEpilogue(std::ostream &out, const MFunction &function,
+                   int savedBytes) {
+  out << "  lea esp, ";
+  writeMemory(out, MReg::phys(PhysReg::EBP), -savedBytes);
+  out << '\n';
+  for (auto it = function.savedRegs.rbegin(); it != function.savedRegs.rend();
+       ++it)
+    out << "  pop " << name(MReg::phys(*it)) << '\n';
+  out << "  pop ebp\n  ret\n";
+}
+
+void writeFunction(std::ostream &out, const MFunction &function) {
+  writePrologue(out, function);
+  const int savedBytes = static_cast<int>(function.savedRegs.size()) * 4;
+  for (const auto &block : function.blocks) {
+    out << block.label << ":\n";
+    for (const auto &inst : block.insts) {
+      if (inst.op == MOpcode::Ret) {
+        writeEpilogue(out, function, savedBytes);
+        continue;
+      }
+      out << "  " << mnemonic(inst.op);
+      if (inst.op == MOpcode::SetCC || inst.op == MOpcode::Jcc)
+        out << suffix(inst.cond);
+      for (size_t i = 0; i < inst.operands.size(); ++i) {
+        out << (i ? ", " : " ");
+        writeOperand(out, inst.operands[i], savedBytes,
+                     inst.op == MOpcode::Lea);
+      }
+      if (inst.op == MOpcode::SetCC)
+        out << " al";
+      if (inst.op == MOpcode::Movzx)
+        out << ", al";
+      out << '\n';
+    }
+  }
+}
+
+void writeGlobal(std::ostream &out, const MGlobal &global) {
+  out << "ALIGN 4\n" << global.name;
+  if (global.values.empty()) {
+    out << " dd " << global.elementCount << " dup (?)\n";
+    return;
+  }
+  unsigned items = 0;
+  for (size_t i = 0; i < global.values.size();) {
+    out << (items == 0 ? " dd " : ", ");
+    if (global.values[i] == 0) {
+      size_t first = i++;
+      while (i < global.values.size() && global.values[i] == 0)
+        ++i;
+      if (i - first > 1)
+        out << i - first << " dup (0)";
+      else
+        out << '0';
+    } else {
+      out << global.values[i++];
+    }
+    if (++items == 16 || i == global.values.size()) {
+      out << '\n';
+      items = 0;
+    }
+  }
+}
+
+} // namespace
+
+void MasmEmitter::emit(const MModule &module, std::ostream &out) {
+  out << ".686p\n.model flat\noption casemap:none\n\n";
+  for (const auto &external : module.externs)
+    out << "EXTERN " << external << ":PROC\n";
+  for (const auto &function : module.functions)
+    if (function.name == "_main")
+      out << "PUBLIC _main\n";
+  out << "\n.data\n";
+  for (const auto &global : module.globals)
+    if (!global.values.empty())
+      writeGlobal(out, global);
+  out << "\n.data?\n";
+  for (const auto &global : module.globals)
+    if (global.values.empty())
+      writeGlobal(out, global);
+  out << "\n.code\n";
+  for (const auto &function : module.functions) {
+    writeFunction(out, function);
+    out << '\n';
+  }
+  out << "END\n";
+}
+
+} // namespace sysy::backend

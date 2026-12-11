@@ -1,0 +1,400 @@
+#include "CodeGen.h"
+#include <stdexcept>
+#include <unordered_map>
+#include <utility>
+#include "ir/Module.h"
+
+namespace sysy::backend {
+namespace {
+
+std::string symbol(const ir::Function &function) {
+  if (function.isDeclaration() || function.getName() == "main")
+    return "_" + function.getName();
+  return function.getName();
+}
+
+void flatten(const ir::Constant &value, std::vector<int32_t> &words) {
+  if (auto *integer = dynamic_cast<const ir::ConstantInt *>(&value)) {
+    words.push_back(integer->getValue());
+  } else if (auto *array = dynamic_cast<const ir::ConstantArray *>(&value)) {
+    for (size_t i = 0; i < array->getNumElements(); ++i)
+      flatten(*array->getElement(i), words);
+  } else {
+    words.insert(words.end(), value.getType()->sizeInBytes() / 4, 0);
+  }
+}
+
+// For GEP indices IA-32 address arithmetic keeps the low 32 bits, including
+// when stepping backwards from an interior pointer.
+int32_t displacement(uint32_t word) {
+  if (word <= INT32_MAX)
+    return static_cast<int32_t>(word);
+  return -1 - static_cast<int32_t>(UINT32_MAX - word);
+}
+
+const ir::ICmpInst *fusedComparison(const ir::BasicBlock &block) {
+  const auto &insts = block.getInstructions();
+  if (insts.size() < 2)
+    return nullptr;
+  auto *branch = dynamic_cast<const ir::BranchInst *>(insts.back().get());
+  auto *cmp = dynamic_cast<const ir::ICmpInst *>(insts[insts.size() - 2].get());
+  if (branch && branch->isConditional() && cmp && cmp->getUsers().size() == 1 &&
+      branch->getOperand(0) == cmp)
+    return cmp;
+  return nullptr;
+}
+
+Cond condition(ir::ICmpPred pred) {
+  switch (pred) {
+  case ir::ICmpPred::EQ:
+    return Cond::E;
+  case ir::ICmpPred::NE:
+    return Cond::NE;
+  case ir::ICmpPred::SLT:
+    return Cond::L;
+  case ir::ICmpPred::SLE:
+    return Cond::LE;
+  case ir::ICmpPred::SGT:
+    return Cond::G;
+  case ir::ICmpPred::SGE:
+    return Cond::GE;
+  }
+  throw std::logic_error("invalid comparison predicate");
+}
+
+struct Copy {
+  MOperand dst;
+  MOperand src;
+};
+
+// A copy can overwrite its destination once all readers of its old value
+// have run. In a cycle, keep one pending source in a temporary to free it.
+void emitCopies(MFunction &function, MBasicBlock &block,
+                std::vector<Copy> copies) {
+  std::unordered_map<uint32_t, size_t> writer;
+  std::vector<size_t> readers(copies.size(), 0);
+  for (size_t i = 0; i < copies.size(); ++i)
+    writer.emplace(copies[i].dst.reg.id, i);
+  for (const auto &copy : copies) {
+    if (copy.src.kind != OperandKind::VirtualReg)
+      continue;
+    auto it = writer.find(copy.src.reg.id);
+    if (it != writer.end())
+      ++readers[it->second];
+  }
+
+  std::vector<size_t> ready;
+  for (size_t i = 0; i < readers.size(); ++i)
+    if (readers[i] == 0)
+      ready.push_back(i);
+  auto release = [&](const MOperand &src) {
+    if (src.kind == OperandKind::VirtualReg) {
+      auto it = writer.find(src.reg.id);
+      if (it != writer.end() && --readers[it->second] == 0)
+        ready.push_back(it->second);
+    }
+  };
+  size_t nextCycle = 0;
+  while (!writer.empty()) {
+    if (ready.empty()) {
+      while (!writer.count(copies[nextCycle].dst.reg.id))
+        ++nextCycle;
+      auto &src = copies[nextCycle].src;
+      auto temp = function.newVReg();
+      block.insts.push_back({MOpcode::Mov, {temp, src}});
+      release(src);
+      src = temp;
+    }
+    size_t i = ready.back();
+    ready.pop_back();
+    const auto &copy = copies[i];
+    block.insts.push_back({MOpcode::Mov, {copy.dst, copy.src}});
+    writer.erase(copy.dst.reg.id);
+    release(copy.src);
+  }
+}
+
+class FunctionLowering {
+public:
+  FunctionLowering(MFunction &out, size_t functionId)
+      : out_(out), labelPrefix_("L_f" + std::to_string(functionId) + "_b") {}
+
+  void run(const ir::Function &function) {
+    for (const auto &block : function.getBlocks())
+      blocks_.emplace(block.get(), newBlock());
+    for (const auto &arg : function.getArgs()) {
+      if (arg->hasUses())
+        emit(MOpcode::Mov,
+             {value(arg.get()), MOperand::stack(8 + 4 * arg->getArgNo())});
+    }
+    for (const auto &block : function.getBlocks()) {
+      current_ = blocks_.at(block.get());
+      const auto *fused = fusedComparison(*block);
+      for (const auto &inst : block->getInstructions()) {
+        if (const auto *branch = dynamic_cast<ir::BranchInst *>(inst.get()))
+          lowerBranch(*branch, fused);
+        else if (inst.get() != fused)
+          lowerInstruction(*inst);
+      }
+    }
+  }
+
+private:
+  size_t newBlock() {
+    size_t id = out_.blocks.size();
+    out_.blocks.push_back({labelPrefix_ + std::to_string(id)});
+    return id;
+  }
+
+  void emit(MOpcode op, std::vector<MOperand> operands = {},
+            Cond cond = Cond::E, bool returnsValue = false) {
+    out_.blocks[current_].insts.push_back(
+        {op, std::move(operands), cond, returnsValue});
+  }
+
+  // Allocate even forward references (in particular, loop-carried values)
+  // a single stable register identity throughout the function.
+  MOperand value(const ir::Value *v) {
+    if (const auto *integer = dynamic_cast<const ir::ConstantInt *>(v))
+      return MOperand::imm(integer->getValue());
+    if (dynamic_cast<const ir::ConstantZero *>(v))
+      return MOperand::imm(0);
+    if (const auto *global = dynamic_cast<const ir::GlobalVariable *>(v))
+      return MOperand::globalAddr(global->getName());
+    auto it = registers_.find(v);
+    if (it != registers_.end())
+      return it->second;
+    return registers_.emplace(v, out_.newVReg()).first->second;
+  }
+
+  MOperand inRegister(MOperand src) {
+    if (src.isReg())
+      return src;
+    auto tmp = out_.newVReg();
+    emit(MOpcode::Mov, {tmp, src});
+    return tmp;
+  }
+
+  MOperand memory(const ir::Value *ptr) {
+    if (const auto *global = dynamic_cast<const ir::GlobalVariable *>(ptr))
+      return MOperand::globalMem(global->getName());
+    return MOperand::mem(inRegister(value(ptr)).reg);
+  }
+
+  void lowerBinary(const ir::BinaryInst &binary) {
+    const auto dst = value(&binary);
+    const auto lhs = value(binary.getOperand(0));
+    const auto rhs = value(binary.getOperand(1));
+    const auto op = binary.getOpCode();
+    if (op == ir::OpCode::SDiv || op == ir::OpCode::SRem) {
+      const auto eax = MOperand::physical(PhysReg::EAX);
+      const auto ecx = MOperand::physical(PhysReg::ECX);
+      emit(MOpcode::Mov, {eax, lhs});
+      emit(MOpcode::Cdq);
+      emit(MOpcode::Mov, {ecx, rhs});
+      emit(MOpcode::Idiv, {ecx});
+      emit(MOpcode::Mov,
+           {dst,
+            op == ir::OpCode::SDiv ? eax : MOperand::physical(PhysReg::EDX)});
+      return;
+    }
+
+    emit(MOpcode::Mov, {dst, lhs});
+    if (op == ir::OpCode::Add)
+      emit(MOpcode::Add, {dst, rhs});
+    else if (op == ir::OpCode::Sub)
+      emit(MOpcode::Sub, {dst, rhs});
+    else
+      emit(MOpcode::Imul, {dst, rhs});
+  }
+
+  void lowerGEP(const ir::GetElementPtrInst &gep) {
+    const auto dst = value(&gep);
+    emit(MOpcode::Mov, {dst, value(gep.getOperand(0))});
+    ir::Type *element = gep.getSourceElementType();
+    uint32_t offset = 0;
+    for (size_t i = 1; i < gep.getNumOperands(); ++i) {
+      if (i > 1)
+        element = static_cast<ir::ArrayType *>(element)->getElementType();
+      auto stride = static_cast<uint32_t>(element->sizeInBytes());
+      auto index = value(gep.getOperand(i));
+      if (index.kind == OperandKind::Imm32) {
+        offset += static_cast<uint32_t>(index.value) * stride;
+        continue;
+      }
+      if (stride != 1) {
+        auto scaled = out_.newVReg();
+        emit(MOpcode::Mov, {scaled, index});
+        if (stride && (stride & (stride - 1)) == 0) {
+          int shift = 0;
+          while ((uint32_t{1} << shift) != stride)
+            ++shift;
+          emit(MOpcode::Shl, {scaled, MOperand::imm(shift)});
+        } else {
+          emit(MOpcode::Imul, {scaled, MOperand::imm(displacement(stride))});
+        }
+        index = scaled;
+      }
+      emit(MOpcode::Add, {dst, index});
+    }
+    if (offset)
+      emit(MOpcode::Add, {dst, MOperand::imm(displacement(offset))});
+  }
+
+  void compare(const ir::ICmpInst &cmp) {
+    const auto lhs = inRegister(value(cmp.getOperand(0)));
+    emit(MOpcode::Cmp, {lhs, value(cmp.getOperand(1))});
+  }
+
+  void lowerCall(const ir::CallInst &call) {
+    for (size_t i = call.getNumArgs(); i > 0; --i)
+      emit(MOpcode::Push, {value(call.getOperand(i - 1))});
+    const bool returnsValue = !call.getType()->isVoid();
+    emit(MOpcode::Call, {MOperand::label(symbol(*call.getCallee()))}, Cond::E,
+         returnsValue);
+    if (call.getNumArgs())
+      emit(MOpcode::Add, {MOperand::physical(PhysReg::ESP),
+                          MOperand::imm(4 * call.getNumArgs())});
+    if (returnsValue)
+      emit(MOpcode::Mov, {value(&call), MOperand::physical(PhysReg::EAX)});
+  }
+
+  void lowerInstruction(const ir::Instruction &inst) {
+    switch (inst.getOpCode()) {
+    case ir::OpCode::Alloca: {
+      const auto *type =
+          static_cast<const ir::AllocaInst &>(inst).getAllocatedType();
+      emit(MOpcode::Lea,
+           {value(&inst), out_.allocateStack(type->sizeInBytes())});
+      break;
+    }
+    case ir::OpCode::Load:
+      emit(MOpcode::Mov, {value(&inst), memory(inst.getOperand(0))});
+      break;
+    case ir::OpCode::Store:
+      emit(MOpcode::Mov,
+           {memory(inst.getOperand(1)), value(inst.getOperand(0))});
+      break;
+    case ir::OpCode::Add:
+    case ir::OpCode::Sub:
+    case ir::OpCode::Mul:
+    case ir::OpCode::SDiv:
+    case ir::OpCode::SRem:
+      lowerBinary(static_cast<const ir::BinaryInst &>(inst));
+      break;
+    case ir::OpCode::ICmp: {
+      const auto &cmp = static_cast<const ir::ICmpInst &>(inst);
+      compare(cmp);
+      emit(MOpcode::SetCC, {}, condition(cmp.getPredicate()));
+      emit(MOpcode::Movzx, {value(&inst)});
+      break;
+    }
+    case ir::OpCode::ZExt:
+      emit(MOpcode::Mov, {value(&inst), value(inst.getOperand(0))});
+      break;
+    case ir::OpCode::GetElementPtr:
+      lowerGEP(static_cast<const ir::GetElementPtrInst &>(inst));
+      break;
+    case ir::OpCode::Call:
+      lowerCall(static_cast<const ir::CallInst &>(inst));
+      break;
+    case ir::OpCode::Ret:
+      if (inst.getNumOperands())
+        emit(MOpcode::Mov,
+             {MOperand::physical(PhysReg::EAX), value(inst.getOperand(0))});
+      emit(MOpcode::Ret, {}, Cond::E, inst.getNumOperands() != 0);
+      break;
+    case ir::OpCode::Phi:
+      break; // The incoming edges define this value.
+    case ir::OpCode::Br:
+      throw std::logic_error("branch requires edge lowering");
+    }
+  }
+
+  size_t lowerEdge(const ir::BranchInst &br, size_t arm) {
+    const auto *target = br.getSuccessors()[arm];
+    const size_t destination = blocks_.at(target);
+    const auto &instructions = target->getInstructions();
+    if (instructions.empty() ||
+        instructions.front()->getOpCode() != ir::OpCode::Phi)
+      return destination;
+    std::vector<Copy> copies;
+    for (const auto &inst : instructions) {
+      const auto *phi = dynamic_cast<const ir::PhiInst *>(inst.get());
+      if (!phi)
+        break;
+      size_t i = 0;
+      while (i < phi->getNumIncoming() &&
+             phi->getIncomingBlock(i) != br.getParent())
+        ++i;
+      if (i == phi->getNumIncoming())
+        throw std::logic_error("missing phi predecessor");
+      auto dst = value(phi);
+      auto src = value(phi->getIncomingValue(i));
+      if (!(src == dst))
+        copies.push_back({dst, src});
+    }
+
+    // An unconditional edge can execute its copies just before its jump.
+    // Conditional arms need private blocks so only the taken copies execute.
+    size_t edge = br.isConditional() ? newBlock() : current_;
+    emitCopies(out_, out_.blocks[edge], std::move(copies));
+    if (!br.isConditional())
+      return destination;
+    auto &trampoline = out_.blocks[edge];
+    trampoline.insts.push_back(
+        {MOpcode::Jmp, {MOperand::label(out_.blocks[destination].label)}});
+    trampoline.successors = {destination};
+    return edge;
+  }
+
+  void lowerBranch(const ir::BranchInst &br, const ir::ICmpInst *fused) {
+    const size_t first = lowerEdge(br, 0);
+    size_t last = first;
+    if (br.isConditional()) {
+      last = lowerEdge(br, 1);
+      Cond cond = Cond::NE;
+      if (fused) {
+        compare(*fused);
+        cond = condition(fused->getPredicate());
+      } else {
+        auto reg = inRegister(value(br.getOperand(0)));
+        emit(MOpcode::Test, {reg, reg});
+      }
+      emit(MOpcode::Jcc, {MOperand::label(out_.blocks[first].label)}, cond);
+      out_.blocks[current_].successors.push_back(first);
+    }
+    emit(MOpcode::Jmp, {MOperand::label(out_.blocks[last].label)});
+    out_.blocks[current_].successors.push_back(last);
+  }
+
+  MFunction &out_;
+  std::string labelPrefix_;
+  std::unordered_map<const ir::BasicBlock *, size_t> blocks_;
+  std::unordered_map<const ir::Value *, MOperand> registers_;
+  size_t current_ = 0;
+};
+} // namespace
+
+MModule CodeGen::lower(const ir::Module &module) {
+  MModule result;
+  for (const auto &global : module.getGlobals()) {
+    MGlobal data{global->getName(), global->getValueType()->sizeInBytes() / 4};
+    if (!global->isZeroInitialized()) {
+      data.values.reserve(data.elementCount);
+      flatten(*global->getInitializer(), data.values);
+    }
+    result.globals.push_back(std::move(data));
+  }
+  for (const auto &function : module.getFunctions()) {
+    if (function->isDeclaration()) {
+      result.externs.push_back(symbol(*function));
+    } else {
+      const size_t id = result.functions.size();
+      result.functions.push_back({symbol(*function)});
+      FunctionLowering(result.functions.back(), id).run(*function);
+    }
+  }
+  return result;
+}
+} // namespace sysy::backend

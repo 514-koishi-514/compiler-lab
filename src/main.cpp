@@ -1,7 +1,12 @@
 #include "SysYLexer.h"
 #include <fstream>
 #include <iostream>
+#include <stdexcept>
 #include <string>
+#include "backend/CodeGen.h"
+#include "backend/MasmEmitter.h"
+#include "backend/Peephole.h"
+#include "backend/RegAlloc.h"
 #include "frontend/IRGenVisitor.h"
 #include "opt/PassManager.h"
 
@@ -38,21 +43,22 @@ int main(int argc, char *argv[]) {
   }
 
   try {
+    std::ifstream source(inputPath);
+    if (!source)
+      throw std::runtime_error("cannot open input: " + inputPath);
+    antlr4::ANTLRInputStream input(source);
+    SysYLexer lexer(&input);
+    antlr4::CommonTokenStream tokens(&lexer);
+    SysYParser parser(&tokens);
+    auto *program = parser.compUnit();
+    if (lexer.getNumberOfSyntaxErrors() || parser.getNumberOfSyntaxErrors())
+      return 1;
+    sysy::ir::Module module;
+    sysy::frontend::IRGenVisitor visitor(module);
+    visitor.visitCompUnit(program);
+    sysy::opt::PassManager::createDefaultPipeline().run(module);
+
     if (!llvmPath.empty()) {
-      std::ifstream source(inputPath);
-      if (!source)
-        throw std::runtime_error("cannot open input: " + inputPath);
-      antlr4::ANTLRInputStream input(source);
-      SysYLexer lexer(&input);
-      antlr4::CommonTokenStream tokens(&lexer);
-      SysYParser parser(&tokens);
-      auto *program = parser.compUnit();
-      if (lexer.getNumberOfSyntaxErrors() || parser.getNumberOfSyntaxErrors())
-        return 1;
-      sysy::ir::Module module;
-      sysy::frontend::IRGenVisitor visitor(module);
-      visitor.visitCompUnit(program);
-      sysy::opt::PassManager::createDefaultPipeline().run(module);
       std::ofstream output(llvmPath);
       module.print(output);
       output.close();
@@ -60,8 +66,14 @@ int main(int argc, char *argv[]) {
         throw std::runtime_error("cannot write output: " + llvmPath);
     }
     if (!asmPath.empty()) {
-      std::cerr << "-S requires the Lab 2 assembly backend.\n";
-      return 1;
+      auto machine = sysy::backend::CodeGen::lower(module);
+      sysy::backend::RegAlloc::run(machine);
+      sysy::backend::Peephole::run(machine);
+      std::ofstream output(asmPath);
+      sysy::backend::MasmEmitter::emit(machine, output);
+      output.close();
+      if (!output)
+        throw std::runtime_error("cannot write output: " + asmPath);
     }
     return 0;
   } catch (const std::exception &error) {
