@@ -1,4 +1,5 @@
 !/test/resources/functional/*.out
+/build/
 /project.zip
 __pycache__/
 /grammar/.antlr/
