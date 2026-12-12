@@ -1,11 +1,16 @@
 #pragma once
 
-#include "SymbolTable.h"
 #include "SysYParser.h"
+
+#include <cstdint>
 #include <optional>
 
 namespace sysy::frontend {
 
+class SymbolTable;
+
+// Evaluate required constants for declarations. Local initializers can use
+// tryEvaluate to leave runtime expressions for the IR builder.
 class ConstEvaluator {
 public:
   explicit ConstEvaluator(const SymbolTable &symbols) : symbols_(symbols) {}
@@ -18,6 +23,8 @@ private:
   std::optional<int32_t> eval(SysYParser::AddExpContext *expr) const;
   std::optional<int32_t> eval(SysYParser::MulExpContext *expr) const;
   std::optional<int32_t> eval(SysYParser::UnaryExpContext *expr) const;
+  std::optional<int32_t> eval(SysYParser::LValContext *lval) const;
+
   const SymbolTable &symbols_;
 };
 

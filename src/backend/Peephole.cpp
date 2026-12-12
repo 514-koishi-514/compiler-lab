@@ -1,11 +1,13 @@
 #include "Peephole.h"
 #include "MachineIR.h"
+
 #include <utility>
+#include <vector>
 
 namespace sysy::backend {
 namespace {
 
-bool writesFlags(const MInst &inst) {
+bool overwritesFlags(const MInst &inst) {
   switch (inst.op) {
   case MOpcode::Add:
   case MOpcode::Sub:
@@ -47,12 +49,7 @@ bool reloadsStore(const MInst &store, const MInst &load) {
          load.operands[1] == store.operands[0];
 }
 
-void simplify(MBasicBlock &block, const MBasicBlock *next) {
-  auto &insts = block.insts;
-  if (!insts.empty() && next && insts.back().op == MOpcode::Jmp &&
-      insts.back().operands[0] == MOperand::label(next->label))
-    insts.pop_back();
-
+void removeNoOps(std::vector<MInst> &insts) {
   // Lowering produces and consumes comparison flags in the same basic block.
   // Scan backwards so arithmetic that supplies a condition is preserved.
   bool needsFlags = false;
@@ -63,14 +60,16 @@ void simplify(MBasicBlock &block, const MBasicBlock *next) {
       continue;
     if (inst.op == MOpcode::SetCC || inst.op == MOpcode::Jcc)
       needsFlags = true;
-    else if (writesFlags(inst))
+    else if (overwritesFlags(inst))
       needsFlags = false;
     --write;
     if (write != i)
       insts[write] = std::move(insts[i]);
   }
   insts.erase(insts.begin(), insts.begin() + write);
+}
 
+void removeRedundantReloads(std::vector<MInst> &insts) {
   // Compare against the surviving predecessor, so repeated reloads collapse.
   size_t kept = 0;
   for (size_t i = 0; i < insts.size(); ++i) {
@@ -81,6 +80,17 @@ void simplify(MBasicBlock &block, const MBasicBlock *next) {
     ++kept;
   }
   insts.resize(kept);
+}
+
+void simplify(MBasicBlock &block, const MBasicBlock *next) {
+  auto &insts = block.insts;
+  if (next && !insts.empty() && insts.back().op == MOpcode::Jmp &&
+      insts.back().operands[0] == MOperand::label(next->label)) {
+    insts.pop_back();
+  }
+
+  removeNoOps(insts);
+  removeRedundantReloads(insts);
 }
 
 } // namespace

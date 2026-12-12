@@ -45,6 +45,7 @@ src/
 │   ├── ConstFoldPass.{h,cpp}   # Constant folding & algebraic identities
 │   └── DeadCodeElimPass.{h,cpp}# Unreachable CFG pruning + dead pure instruction removal
 └── backend/                    # IR -> 32-bit x86 MASM (UASM 2.57 COFF-compatible)
+    ├── BackendPipeline.{h,cpp} # emitMasm runs lowering, allocation, peephole cleanup and emission
     ├── MachineIR.{h,cpp}       # x86 MachineModule/MachineFunction/MachineBlock/MachineInst/Operand
     ├── MasmEmitter.{h,cpp}     # Formats MachineIR into flat 32-bit MASM (.686p/.model flat)
     ├── RegAlloc.{h,cpp}        # Liveness + register allocation (eax,ecx,edx,ebx,esi,edi; ebp/esp reserved)

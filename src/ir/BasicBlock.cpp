@@ -1,8 +1,10 @@
 #include "BasicBlock.h"
 #include "Function.h"
+
 #include <algorithm>
 #include <ostream>
 #include <stdexcept>
+#include <utility>
 
 namespace sysy::ir {
 
@@ -27,30 +29,40 @@ Instruction *BasicBlock::getTerminator() const {
   return instructions_.back().get();
 }
 
+void BasicBlock::validateInsertion(size_t pos, const Instruction &inst) const {
+  const bool atEnd = pos == instructions_.size();
+  if ((atEnd && isTerminated()) || (inst.isTerminator() && !atEnd))
+    throw std::logic_error("terminator must end block");
+  const auto op = inst.getOpCode();
+  if (op == OpCode::Phi && pos &&
+      instructions_[pos - 1]->getOpCode() != OpCode::Phi)
+    throw std::logic_error("phi must precede ordinary instructions");
+  if (op != OpCode::Phi && !atEnd &&
+      instructions_[pos]->getOpCode() == OpCode::Phi)
+    throw std::logic_error("cannot insert before phi");
+  if (op == OpCode::Alloca && this != parent_->getEntryBlock())
+    throw std::logic_error("alloca belongs in entry");
+
+  if (const auto *branch = dynamic_cast<const BranchInst *>(&inst)) {
+    for (const auto *target : branch->getSuccessors()) {
+      if (target->getParent() != parent_)
+        throw std::invalid_argument("branch leaves function");
+    }
+  }
+  if (op == OpCode::Ret) {
+    const auto *result = parent_->getFunctionType()->getReturnType();
+    const bool matches = inst.getNumOperands()
+                             ? inst.getOperand(0)->getType() == result
+                             : result->isVoid();
+    if (!matches)
+      throw std::invalid_argument("return type mismatch");
+  }
+}
+
 Instruction *BasicBlock::insert(size_t pos, std::unique_ptr<Instruction> inst) {
   if (!inst)
     throw std::invalid_argument("missing instruction");
-  const bool atEnd = pos == instructions_.size();
-  if ((atEnd && isTerminated()) || (inst->isTerminator() && !atEnd))
-    throw std::logic_error("terminator must end block");
-  if (inst->getOpCode() == OpCode::Phi && pos &&
-      instructions_[pos - 1]->getOpCode() != OpCode::Phi)
-    throw std::logic_error("phi must precede ordinary instructions");
-  if (inst->getOpCode() != OpCode::Phi && pos < instructions_.size() &&
-      instructions_[pos]->getOpCode() == OpCode::Phi)
-    throw std::logic_error("cannot insert before phi");
-  if (inst->getOpCode() == OpCode::Alloca && this != parent_->getEntryBlock())
-    throw std::logic_error("alloca belongs in entry");
-  if (auto *br = dynamic_cast<BranchInst *>(inst.get()))
-    for (auto *target : br->getSuccessors())
-      if (target->getParent() != parent_)
-        throw std::invalid_argument("branch leaves function");
-  if (inst->getOpCode() == OpCode::Ret) {
-    auto *result = parent_->getFunctionType()->getReturnType();
-    if (inst->getNumOperands() ? inst->getOperand(0)->getType() != result
-                               : !result->isVoid())
-      throw std::invalid_argument("return type mismatch");
-  }
+  validateInsertion(pos, *inst);
   inst->parent_ = this;
   auto it = instructions_.insert(instructions_.begin() + pos, std::move(inst));
   return it->get();
@@ -62,10 +74,11 @@ Instruction *BasicBlock::appendInst(std::unique_ptr<Instruction> inst) {
 
 Instruction *BasicBlock::insertFront(std::unique_ptr<Instruction> inst) {
   size_t pos = 0;
-  if (inst && inst->getOpCode() != OpCode::Phi)
+  if (inst && inst->getOpCode() != OpCode::Phi) {
     while (pos < instructions_.size() &&
            instructions_[pos]->getOpCode() == OpCode::Phi)
       ++pos;
+  }
   return insert(pos, std::move(inst));
 }
 
@@ -91,10 +104,12 @@ std::vector<BasicBlock *> BasicBlock::getSuccessors() const {
 
 std::vector<BasicBlock *> BasicBlock::getPredecessors() const {
   std::vector<BasicBlock *> preds;
-  for (auto &block : parent_->getBlocks())
-    for (auto *succ : block->getSuccessors())
+  for (const auto &block : parent_->getBlocks()) {
+    for (const auto *succ : block->getSuccessors()) {
       if (succ == this)
         preds.push_back(block.get());
+    }
+  }
   return preds;
 }
 

@@ -1,8 +1,12 @@
 #include "MasmEmitter.h"
 #include "MachineIR.h"
+
 #include <array>
+#include <cstdint>
+#include <optional>
 #include <ostream>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 
 namespace sysy::backend {
@@ -11,6 +15,7 @@ namespace {
 const char *name(MReg reg) {
   static constexpr std::array names = {"eax", "ecx", "edx", "ebx",
                                        "esi", "edi", "ebp", "esp"};
+  static_assert(names.size() == static_cast<size_t>(PhysReg::ESP) + 1);
   if (reg.isVirtual)
     throw std::logic_error("unallocated virtual register");
   return names.at(reg.id);
@@ -18,6 +23,7 @@ const char *name(MReg reg) {
 
 const char *suffix(Cond condition) {
   static constexpr std::array names = {"e", "ne", "l", "le", "g", "ge"};
+  static_assert(names.size() == static_cast<size_t>(Cond::GE) + 1);
   return names.at(static_cast<size_t>(condition));
 }
 
@@ -81,26 +87,32 @@ void writeOperand(std::ostream &out, const MOperand &operand, int savedBytes,
   }
 }
 
+// Touch each 4 KiB page so ESP never skips the Win32 stack guard. EAX is
+// caller-saved and incoming arguments still reside above EBP.
+void allocateFrame(std::ostream &out, const MFunction &function,
+                   int savedBytes) {
+  constexpr int pageSize = 4096;
+  if (const int pages = function.frameSize / pageSize) {
+    const std::string probe = "L_probe_" + function.name;
+    out << "  mov eax, " << pages << '\n'
+        << probe << ":\n  sub esp, " << pageSize << '\n'
+        << "  test DWORD PTR [esp], eax\n"
+        << "  dec eax\n  jnz " << probe << '\n';
+  }
+  if (const int tail = function.frameSize % pageSize) {
+    out << "  sub esp, " << tail << '\n';
+    // Include the saved registers when deciding whether to probe the tail.
+    if (function.frameSize >= pageSize - savedBytes)
+      out << "  test DWORD PTR [esp], eax\n";
+  }
+}
+
 void writePrologue(std::ostream &out, const MFunction &function,
                    int savedBytes) {
   out << function.name << ":\n  push ebp\n  mov ebp, esp\n";
   for (PhysReg reg : function.savedRegs)
     out << "  push " << name(MReg::phys(reg)) << '\n';
-
-  constexpr int pageSize = 4096;
-  if (int pages = function.frameSize / pageSize) {
-    // EAX is caller-saved and incoming arguments still reside above EBP.
-    // Touch each page before advancing past the Windows stack guard.
-    std::string probe = "L_probe_" + function.name;
-    out << "  mov eax, " << pages << '\n'
-        << probe << ":\n  sub esp, 4096\n  test DWORD PTR [esp], eax\n"
-        << "  dec eax\n  jnz " << probe << '\n';
-  }
-  if (int tail = function.frameSize % pageSize) {
-    out << "  sub esp, " << tail << '\n';
-    if (function.frameSize >= pageSize - savedBytes)
-      out << "  test DWORD PTR [esp], eax\n";
-  }
+  allocateFrame(out, function, savedBytes);
 }
 
 void writeEpilogue(std::ostream &out, const MFunction &function,
@@ -114,29 +126,32 @@ void writeEpilogue(std::ostream &out, const MFunction &function,
   out << "  pop ebp\n  ret\n";
 }
 
+void writeInstruction(std::ostream &out, const MInst &inst, int savedBytes) {
+  out << "  " << mnemonic(inst.op);
+  if (inst.op == MOpcode::SetCC || inst.op == MOpcode::Jcc)
+    out << suffix(inst.cond);
+  for (size_t i = 0; i < inst.operands.size(); ++i) {
+    out << (i ? ", " : " ");
+    writeOperand(out, inst.operands[i], savedBytes, inst.op == MOpcode::Lea);
+  }
+  // Some IA-32 registers have no low-byte alias. Always use AL for setcc.
+  if (inst.op == MOpcode::SetCC)
+    out << " al";
+  if (inst.op == MOpcode::Movzx)
+    out << ", al";
+  out << '\n';
+}
+
 void writeFunction(std::ostream &out, const MFunction &function) {
   const int savedBytes = static_cast<int>(function.savedRegs.size()) * 4;
   writePrologue(out, function, savedBytes);
   for (const auto &block : function.blocks) {
     out << block.label << ":\n";
     for (const auto &inst : block.insts) {
-      if (inst.op == MOpcode::Ret) {
+      if (inst.op == MOpcode::Ret)
         writeEpilogue(out, function, savedBytes);
-        continue;
-      }
-      out << "  " << mnemonic(inst.op);
-      if (inst.op == MOpcode::SetCC || inst.op == MOpcode::Jcc)
-        out << suffix(inst.cond);
-      for (size_t i = 0; i < inst.operands.size(); ++i) {
-        out << (i ? ", " : " ");
-        writeOperand(out, inst.operands[i], savedBytes,
-                     inst.op == MOpcode::Lea);
-      }
-      if (inst.op == MOpcode::SetCC)
-        out << " al";
-      if (inst.op == MOpcode::Movzx)
-        out << ", al";
-      out << '\n';
+      else
+        writeInstruction(out, inst, savedBytes);
     }
   }
 }
@@ -147,11 +162,12 @@ void writeGlobal(std::ostream &out, const MGlobal &global) {
     out << " dd " << global.elementCount << " dup (?)\n";
     return;
   }
+  constexpr unsigned itemsPerLine = 16;
   unsigned items = 0;
   for (size_t i = 0; i < global.values.size();) {
     out << (items == 0 ? " dd " : ", ");
     if (global.values[i] == 0) {
-      size_t first = i++;
+      const size_t first = i++;
       while (i < global.values.size() && global.values[i] == 0)
         ++i;
       if (i - first > 1)
@@ -161,7 +177,7 @@ void writeGlobal(std::ostream &out, const MGlobal &global) {
     } else {
       out << global.values[i++];
     }
-    if (++items == 16 || i == global.values.size()) {
+    if (++items == itemsPerLine || i == global.values.size()) {
       out << '\n';
       items = 0;
     }
@@ -174,17 +190,20 @@ void MasmEmitter::emit(const MModule &module, std::ostream &out) {
   out << ".686p\n.model flat\noption casemap:none\n\n";
   for (const auto &external : module.externs)
     out << "EXTERN " << external << ":PROC\n";
-  for (const auto &function : module.functions)
+  for (const auto &function : module.functions) {
     if (function.name == "_main")
       out << "PUBLIC _main\n";
+  }
   out << "\n.data\n";
-  for (const auto &global : module.globals)
+  for (const auto &global : module.globals) {
     if (!global.values.empty())
       writeGlobal(out, global);
+  }
   out << "\n.data?\n";
-  for (const auto &global : module.globals)
+  for (const auto &global : module.globals) {
     if (global.values.empty())
       writeGlobal(out, global);
+  }
   out << "\n.code\n";
   for (const auto &function : module.functions) {
     writeFunction(out, function);

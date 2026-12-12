@@ -1,7 +1,9 @@
 #include "Function.h"
+
 #include <algorithm>
 #include <ostream>
 #include <stdexcept>
+#include <utility>
 
 namespace sysy::ir {
 
@@ -38,7 +40,6 @@ BasicBlock *Function::createBasicBlock(const std::string & /*hint*/) {
   return blocks_.back().get();
 }
 
-// Callers detach incoming control-flow edges and value uses first.
 void Function::eraseBasicBlock(BasicBlock *block) {
   auto it = std::find_if(blocks_.begin(), blocks_.end(),
                          [block](const auto &p) { return p.get() == block; });
@@ -64,7 +65,7 @@ void Function::print(std::ostream &os) const {
     return;
   }
   os << " {\n";
-  for (auto &block : blocks_)
+  for (const auto &block : blocks_)
     block->print(os);
   os << "}\n";
 }

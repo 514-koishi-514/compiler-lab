@@ -1,13 +1,16 @@
 #include "RegAlloc.h"
 #include "MachineIR.h"
+
 #include <algorithm>
 #include <array>
 #include <functional>
 #include <limits>
+#include <optional>
 #include <queue>
 #include <set>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 namespace sysy::backend {
 namespace {
@@ -28,42 +31,47 @@ size_t number(MReg reg) {
 
 struct BlockLiveness {
   size_t start = 0;
+  size_t end = 0;
   std::set<size_t> def, liveIn, liveOut;
 };
 
 std::vector<BlockLiveness> computeLiveness(const MFunction &function) {
   std::vector<BlockLiveness> blocks(function.blocks.size());
   std::vector<std::vector<size_t>> predecessors(blocks.size());
-  std::vector<std::pair<size_t, size_t>> work;
+  std::vector<std::pair<size_t, size_t>> worklist;
+  auto markLiveIn = [&](size_t index, size_t id) {
+    auto &block = blocks[index];
+    if (!block.def.count(id) && block.liveIn.insert(id).second)
+      worklist.emplace_back(index, id);
+  };
+
   size_t position = 0;
   for (size_t i = 0; i < blocks.size(); ++i) {
+    const auto &source = function.blocks[i];
     auto &block = blocks[i];
+    // Empty blocks still have one position for values live through them.
     block.start = position;
-    for (auto successor : function.blocks[i].successors)
+    position += std::max<size_t>(1, source.insts.size());
+    block.end = position - 1;
+    for (auto successor : source.successors)
       predecessors.at(successor).push_back(i);
-    const auto &insts = function.blocks[i].insts;
-    position += std::max<size_t>(1, insts.size());
-    for (const auto &inst : insts) {
-      for (auto reg : inst.uses()) {
-        const auto id = number(reg);
-        if (!block.def.count(id) && block.liveIn.insert(id).second)
-          work.emplace_back(i, id);
-      }
+
+    // A use before the first definition needs the incoming value.
+    for (const auto &inst : source.insts) {
+      for (auto reg : inst.uses())
+        markLiveIn(i, number(reg));
       for (auto reg : inst.defs())
         block.def.insert(number(reg));
     }
   }
 
-  // Propagate each newly live register once per incoming edge. A definition
-  // keeps the predecessor's live-out value from propagating to its entry.
-  while (!work.empty()) {
-    auto [i, id] = work.back();
-    work.pop_back();
+  // Propagate each new live-in once per edge, stopping at definitions.
+  while (!worklist.empty()) {
+    auto [i, id] = worklist.back();
+    worklist.pop_back();
     for (auto pred : predecessors[i]) {
-      auto &block = blocks[pred];
-      if (block.liveOut.insert(id).second && !block.def.count(id) &&
-          block.liveIn.insert(id).second)
-        work.emplace_back(pred, id);
+      if (blocks[pred].liveOut.insert(id).second)
+        markLiveIn(pred, id);
     }
   }
   return blocks;
@@ -79,6 +87,13 @@ struct Interval {
     first = std::min(first, position);
     last = std::max(last, position);
   }
+
+  bool intersects(const std::vector<size_t> &positions) const {
+    auto it = std::lower_bound(positions.begin(), positions.end(), first);
+    return it != positions.end() && *it <= last;
+  }
+
+  MOperand spillSlot() const { return MOperand::stack(spillOffset); }
 };
 
 unsigned fixedRegisters(const std::vector<MReg> &regs) {
@@ -99,7 +114,9 @@ public:
 
 private:
   void buildIntervals();
+  unsigned recordOperands(const std::vector<MReg> &regs, size_t position);
   void assignRegisters();
+  void foldSpill(MInst &inst) const;
   void rewrite(MInst inst, unsigned live, std::vector<MInst> &output);
   MOperand backupSlot(PhysReg reg);
 
@@ -111,63 +128,59 @@ private:
   std::array<std::optional<MOperand>, allocatable.size()> backups_{};
 };
 
+unsigned LinearScan::recordOperands(const std::vector<MReg> &regs,
+                                    size_t position) {
+  for (auto reg : regs) {
+    if (reg.isVirtual)
+      intervals_.at(reg.id).extend(position);
+  }
+  return fixedRegisters(regs);
+}
+
 void LinearScan::buildIntervals() {
-  auto blocks = computeLiveness(function_);
+  const auto blocks = computeLiveness(function_);
   for (size_t i = 0; i < blocks.size(); ++i) {
     const auto &block = blocks[i];
     const auto &insts = function_.blocks[i].insts;
-    const size_t end = block.start + std::max<size_t>(1, insts.size()) - 1;
-    occupied_.resize(end + 1);
-    // The instructions below supply the interior endpoints. A live-through
-    // value reaches both boundaries, including on back-edges and phi edges.
-    for (auto id : block.liveIn)
+    occupied_.resize(block.end + 1);
+
+    // Extend to a boundary only for values live across that edge. Uses and
+    // definitions below supply the exact endpoints inside the block.
+    for (auto id : block.liveIn) {
       if (id >= physicalCount)
         intervals_.at(id - physicalCount).extend(block.start);
+    }
 
     unsigned liveFixed = 0;
     for (auto id : block.liveOut) {
       if (id >= physicalCount)
-        intervals_.at(id - physicalCount).extend(end);
+        intervals_.at(id - physicalCount).extend(block.end);
       else
         liveFixed |= bit(static_cast<PhysReg>(id));
     }
-    occupied_[end] = liveFixed;
+    occupied_[block.end] = liveFixed;
     for (size_t j = insts.size(); j-- > 0;) {
       const size_t position = block.start + j;
-      const auto uses = insts[j].uses();
-      const auto defs = insts[j].defs();
-      for (const auto *regs : {&uses, &defs}) {
-        for (auto reg : *regs) {
-          if (reg.isVirtual)
-            intervals_.at(reg.id).extend(position);
-        }
-      }
-      const unsigned read = fixedRegisters(uses);
-      const unsigned written = fixedRegisters(defs);
+      const unsigned read = recordOperands(insts[j].uses(), position);
+      const unsigned written = recordOperands(insts[j].defs(), position);
       occupied_[position] = liveFixed | read | written;
       liveFixed = (liveFixed & ~written) | read;
     }
   }
 }
 
-void LinearScan::assignRegisters() {
+void assignPhysicalRegisters(const std::vector<Interval *> &order,
+                             const std::vector<unsigned> &occupied) {
   // Sorted positions allow an interval to query each fixed register with one
   // binary search, even in a long straight-line function with many calls.
   std::array<std::vector<size_t>, allocatable.size()> fixed;
-  for (size_t pos = 0; pos < occupied_.size(); ++pos) {
+  for (size_t pos = 0; pos < occupied.size(); ++pos) {
     for (auto reg : allocatable) {
-      if (occupied_[pos] & bit(reg))
+      if (occupied[pos] & bit(reg))
         fixed[static_cast<size_t>(reg)].push_back(pos);
     }
   }
-  std::vector<Interval *> order;
-  for (auto &interval : intervals_) {
-    if (interval.first <= interval.last)
-      order.push_back(&interval);
-  }
-  std::stable_sort(
-      order.begin(), order.end(),
-      [](const Interval *a, const Interval *b) { return a->first < b->first; });
+
   std::array<Interval *, allocatable.size()> active{};
   for (auto *interval : order) {
     // Prefer a free register. Under pressure, keep the interval ending first
@@ -175,10 +188,7 @@ void LinearScan::assignRegisters() {
     size_t furthestEnd = interval->last;
     for (auto reg : allocatable) {
       const size_t r = static_cast<size_t>(reg);
-      const auto &positions = fixed[r];
-      const auto pos =
-          std::lower_bound(positions.begin(), positions.end(), interval->first);
-      if (pos != positions.end() && *pos <= interval->last)
+      if (interval->intersects(fixed[r]))
         continue;
       if (!active[r] || active[r]->last < interval->first) {
         interval->reg = reg;
@@ -196,26 +206,42 @@ void LinearScan::assignRegisters() {
       prior = interval;
     }
   }
+}
 
+void LinearScan::assignRegisters() {
+  std::vector<Interval *> order;
+  order.reserve(intervals_.size());
+  for (auto &interval : intervals_) {
+    if (interval.first <= interval.last)
+      order.push_back(&interval);
+  }
+  // Keep virtual register order as the tie-breaker for equal starts.
+  std::stable_sort(
+      order.begin(), order.end(),
+      [](const Interval *a, const Interval *b) { return a->first < b->first; });
+  assignPhysicalRegisters(order, occupied_);
+
+  // Resolve spills only after all possible evictions are known.
   using SpillSlot = std::pair<size_t, int32_t>; // Last use and frame offset.
   std::priority_queue<SpillSlot, std::vector<SpillSlot>,
                       std::greater<SpillSlot>>
       spillSlots;
   for (auto *interval : order) {
-    if (!interval->reg) {
-      // Both endpoints are inclusive. Values used or defined by the same
-      // instruction must keep distinct homes during scratch rewriting.
-      if (!spillSlots.empty() && spillSlots.top().first < interval->first) {
-        interval->spillOffset = spillSlots.top().second;
-        spillSlots.pop();
-      } else {
-        interval->spillOffset = function_.allocateStack(4).value;
-      }
-      spillSlots.emplace(interval->last, interval->spillOffset);
+    if (interval->reg) {
+      for (size_t pos = interval->first; pos <= interval->last; ++pos)
+        occupied_[pos] |= bit(*interval->reg);
       continue;
     }
-    for (size_t pos = interval->first; pos <= interval->last; ++pos)
-      occupied_[pos] |= bit(*interval->reg);
+
+    // Both endpoints are inclusive. Values used or defined by the same
+    // instruction must keep distinct homes during scratch rewriting.
+    if (!spillSlots.empty() && spillSlots.top().first < interval->first) {
+      interval->spillOffset = spillSlots.top().second;
+      spillSlots.pop();
+    } else {
+      interval->spillOffset = function_.allocateStack(4).value;
+    }
+    spillSlots.emplace(interval->last, interval->spillOffset);
   }
 }
 
@@ -244,6 +270,20 @@ bool acceptsMemory(MOpcode op, size_t operand) {
   }
 }
 
+void LinearScan::foldSpill(MInst &inst) const {
+  if (std::any_of(inst.operands.begin(), inst.operands.end(),
+                  [](const MOperand &op) { return op.isMemory(); }))
+    return;
+
+  for (size_t i = 0; i < inst.operands.size(); ++i) {
+    auto &operand = inst.operands[i];
+    if (operand.kind == OperandKind::VirtualReg && acceptsMemory(inst.op, i)) {
+      operand = intervals_[operand.reg.id].spillSlot();
+      return;
+    }
+  }
+}
+
 template <class F>
 void rewriteRegisters(MInst &inst, F replace) {
   for (auto &operand : inst.operands) {
@@ -259,6 +299,19 @@ void rewriteRegisters(MInst &inst, F replace) {
   }
 }
 
+// Prefer a dead register. A live one can be borrowed unless the instruction
+// itself needs it, including any scratch registers already selected.
+PhysReg chooseScratch(unsigned reserved, unsigned live) {
+  for (auto unavailable : {reserved | live, reserved}) {
+    for (auto reg : allocatable) {
+      if (!(unavailable & bit(reg)))
+        return reg;
+    }
+  }
+  throw std::logic_error(
+      "x86 instruction requires too many simultaneous registers");
+}
+
 MOperand LinearScan::backupSlot(PhysReg reg) {
   auto &slot = backups_[static_cast<size_t>(reg)];
   if (!slot)
@@ -267,70 +320,44 @@ MOperand LinearScan::backupSlot(PhysReg reg) {
 }
 
 void LinearScan::rewrite(MInst inst, unsigned live, std::vector<MInst> &out) {
-  rewriteRegisters(inst, [&](MReg r) {
-    if (r.isVirtual && intervals_[r.id].reg)
-      return MReg::phys(*intervals_[r.id].reg);
-    return r;
+  rewriteRegisters(inst, [&](MReg operand) {
+    if (operand.isVirtual && intervals_[operand.id].reg)
+      return MReg::phys(*intervals_[operand.id].reg);
+    return operand;
   });
-
-  if (std::none_of(inst.operands.begin(), inst.operands.end(),
-                   [](const MOperand &op) { return op.isMemory(); })) {
-    for (size_t i = 0; i < inst.operands.size(); ++i) {
-      auto &operand = inst.operands[i];
-      if (operand.kind == OperandKind::VirtualReg &&
-          acceptsMemory(inst.op, i)) {
-        operand = MOperand::stack(intervals_[operand.reg.id].spillOffset);
-        break;
-      }
-    }
-  }
+  foldSpill(inst);
 
   const auto uses = inst.uses();
   const auto defs = inst.defs();
   unsigned reserved = fixedRegisters(uses) | fixedRegisters(defs);
-  struct Scratch {
-    uint32_t id;
-    PhysReg reg;
-  };
-  std::vector<Scratch> scratches;
-  rewriteRegisters(inst, [&](MReg r) {
-    if (!r.isVirtual)
-      return r;
-    for (auto scratch : scratches) {
-      if (scratch.id == r.id)
-        return MReg::phys(scratch.reg);
-    }
-    // Prefer a dead register. If every register is live, borrow one around
-    // this instruction using a private frame slot. MOV preserves the flags.
-    for (auto unavailable : {reserved | live, reserved}) {
-      for (auto reg : allocatable) {
-        if (unavailable & bit(reg))
-          continue;
-        reserved |= bit(reg);
-        scratches.push_back({r.id, reg});
-        auto target = MOperand::physical(reg);
-        if (live & bit(reg))
-          out.push_back({MOpcode::Mov, {backupSlot(reg), target}});
-        if (std::find(uses.begin(), uses.end(), r) != uses.end()) {
-          auto home = MOperand::stack(intervals_[r.id].spillOffset);
-          out.push_back({MOpcode::Mov, {target, home}});
-        }
+  std::vector<std::pair<MReg, PhysReg>> scratches;
+  rewriteRegisters(inst, [&](MReg operand) {
+    if (!operand.isVirtual)
+      return operand;
+    for (auto [spilled, reg] : scratches) {
+      if (spilled == operand)
         return MReg::phys(reg);
-      }
     }
-    throw std::logic_error(
-        "x86 instruction requires too many simultaneous registers");
+
+    const auto reg = chooseScratch(reserved, live);
+    reserved |= bit(reg);
+    scratches.emplace_back(operand, reg);
+    // MOV preserves flags across spill loads, stores and borrowed registers.
+    const auto temp = MOperand::physical(reg);
+    if (live & bit(reg))
+      out.push_back({MOpcode::Mov, {backupSlot(reg), temp}});
+    if (std::find(uses.begin(), uses.end(), operand) != uses.end())
+      out.push_back({MOpcode::Mov, {temp, intervals_[operand.id].spillSlot()}});
+    return MReg::phys(reg);
   });
+
   out.push_back(std::move(inst));
-  for (auto scratch : scratches) {
-    auto temp = MOperand::physical(scratch.reg);
-    if (std::find(defs.begin(), defs.end(), MReg::virt(scratch.id)) !=
-        defs.end()) {
-      auto home = MOperand::stack(intervals_[scratch.id].spillOffset);
-      out.push_back({MOpcode::Mov, {home, temp}});
-    }
-    if (live & bit(scratch.reg))
-      out.push_back({MOpcode::Mov, {temp, backupSlot(scratch.reg)}});
+  for (auto [spilled, reg] : scratches) {
+    const auto temp = MOperand::physical(reg);
+    if (std::find(defs.begin(), defs.end(), spilled) != defs.end())
+      out.push_back({MOpcode::Mov, {intervals_[spilled.id].spillSlot(), temp}});
+    if (live & bit(reg))
+      out.push_back({MOpcode::Mov, {temp, backupSlot(reg)}});
   }
 }
 

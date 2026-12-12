@@ -1,14 +1,20 @@
 #include "CodeGen.h"
+#include "ir/Module.h"
+
+#include <cstdint>
+#include <optional>
 #include <stdexcept>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
-#include "ir/Module.h"
+#include <vector>
 
 namespace sysy::backend {
 namespace {
 
-std::string symbol(const ir::Function &function) {
+// Only the entry point and external runtime symbols need cdecl decoration.
+std::string functionSymbol(const ir::Function &function) {
   if (function.isDeclaration() || function.getName() == "main")
     return "_" + function.getName();
   return function.getName();
@@ -19,9 +25,35 @@ struct FunctionInfo {
   std::vector<const ir::AllocaInst *> staticCandidates;
 };
 using CallGraph = std::unordered_map<const ir::Function *, FunctionInfo>;
-using StaticArrays = std::unordered_map<const ir::Instruction *, std::string>;
+using StaticArrays = std::unordered_map<const ir::AllocaInst *, std::string>;
 
-bool callsItself(const ir::Function *function, const CallGraph &graph) {
+FunctionInfo analyzeFunction(const ir::Function &function) {
+  FunctionInfo info;
+  // All entry-block arrays share a strict 64 KiB stack budget. An array
+  // moved to BSS leaves the remaining space available to smaller arrays.
+  size_t remainingBytes = 64 * 1024;
+  for (const auto &block : function.getBlocks()) {
+    for (const auto &inst : block->getInstructions()) {
+      if (const auto *call = dynamic_cast<const ir::CallInst *>(inst.get())) {
+        if (!call->getCallee()->isDeclaration())
+          info.callees.push_back(call->getCallee());
+        continue;
+      }
+
+      const auto *alloc = dynamic_cast<const ir::AllocaInst *>(inst.get());
+      if (!alloc || !alloc->getAllocatedType()->isArray())
+        continue;
+      const size_t bytes = alloc->getAllocatedType()->sizeInBytes();
+      if (bytes >= remainingBytes)
+        info.staticCandidates.push_back(alloc);
+      else
+        remainingBytes -= bytes;
+    }
+  }
+  return info;
+}
+
+bool isRecursive(const ir::Function *function, const CallGraph &graph) {
   auto pending = graph.at(function).callees;
   std::unordered_set<const ir::Function *> visited;
   while (!pending.empty()) {
@@ -38,31 +70,10 @@ bool callsItself(const ir::Function *function, const CallGraph &graph) {
 }
 
 StaticArrays allocateStaticArrays(const ir::Module &module, MModule &result) {
-  constexpr size_t arrayStackBudget = 65536;
   CallGraph graph;
   for (const auto &function : module.getFunctions()) {
-    if (function->isDeclaration())
-      continue;
-    auto &info = graph[function.get()];
-    size_t stackArrayBytes = 0;
-    for (const auto &block : function->getBlocks()) {
-      for (const auto &inst : block->getInstructions()) {
-        if (const auto *call = dynamic_cast<const ir::CallInst *>(inst.get())) {
-          if (!call->getCallee()->isDeclaration())
-            info.callees.push_back(call->getCallee());
-        } else if (const auto *alloc =
-                       dynamic_cast<const ir::AllocaInst *>(inst.get())) {
-          const auto *type = alloc->getAllocatedType();
-          if (type->isArray()) {
-            const size_t bytes = type->sizeInBytes();
-            if (bytes >= arrayStackBudget - stackArrayBytes)
-              info.staticCandidates.push_back(alloc);
-            else
-              stackArrayBytes += bytes;
-          }
-        }
-      }
-    }
+    if (!function->isDeclaration())
+      graph.emplace(function.get(), analyzeFunction(*function));
   }
 
   StaticArrays symbols;
@@ -70,10 +81,10 @@ StaticArrays allocateStaticArrays(const ir::Module &module, MModule &result) {
     if (function->isDeclaration())
       continue;
     const auto &arrays = graph.at(function.get()).staticCandidates;
-    if (arrays.empty() || callsItself(function.get(), graph))
+    if (arrays.empty() || isRecursive(function.get(), graph))
       continue;
-    // A single activation owns each object. Its IR initializer still runs on
-    // every entry to the source declaration.
+    // Only non-recursive functions have at most one live activation. Their
+    // initializers still execute each time the declaration is reached.
     for (const auto *alloc : arrays) {
       const auto name = "s_" + std::to_string(symbols.size());
       const auto bytes = alloc->getAllocatedType()->sizeInBytes();
@@ -84,23 +95,17 @@ StaticArrays allocateStaticArrays(const ir::Module &module, MModule &result) {
   return symbols;
 }
 
-void flatten(const ir::Constant &value, std::vector<int32_t> &words) {
-  if (auto *integer = dynamic_cast<const ir::ConstantInt *>(&value)) {
+void flattenInitializer(const ir::Constant &value,
+                        std::vector<int32_t> &words) {
+  if (const auto *integer = dynamic_cast<const ir::ConstantInt *>(&value)) {
     words.push_back(integer->getValue());
-  } else if (auto *array = dynamic_cast<const ir::ConstantArray *>(&value)) {
+  } else if (const auto *array =
+                 dynamic_cast<const ir::ConstantArray *>(&value)) {
     for (size_t i = 0; i < array->getNumElements(); ++i)
-      flatten(*array->getElement(i), words);
+      flattenInitializer(*array->getElement(i), words);
   } else {
     words.insert(words.end(), value.getType()->sizeInBytes() / 4, 0);
   }
-}
-
-// For GEP indices IA-32 address arithmetic keeps the low 32 bits, including
-// when stepping backwards from an interior pointer.
-int32_t displacement(uint32_t word) {
-  if (word <= INT32_MAX)
-    return static_cast<int32_t>(word);
-  return -1 - static_cast<int32_t>(UINT32_MAX - word);
 }
 
 // Returns a nonzero shift for powers of two greater than one.
@@ -115,6 +120,7 @@ int powerOfTwoShift(int64_t value) {
   return shift;
 }
 
+// A branch can use flags directly if it is the adjacent compare's only user.
 const ir::ICmpInst *fusedComparison(const ir::BasicBlock &block) {
   const auto &insts = block.getInstructions();
   if (insts.size() < 2)
@@ -125,6 +131,18 @@ const ir::ICmpInst *fusedComparison(const ir::BasicBlock &block) {
       branch->getOperand(0) == cmp)
     return cmp;
   return nullptr;
+}
+
+bool foldsIntoMemory(const ir::GetElementPtrInst &gep) {
+  if (gep.getUsers().size() != 1)
+    return false;
+  const auto *user =
+      dynamic_cast<const ir::Instruction *>(*gep.getUsers().begin());
+  if (!user || user->getParent() != gep.getParent())
+    return false;
+  return user->getOpCode() == ir::OpCode::Load ||
+         (user->getOpCode() == ir::OpCode::Store &&
+          user->getOperand(1) == &gep);
 }
 
 Cond condition(ir::ICmpPred pred) {
@@ -167,16 +185,18 @@ void emitCopies(MFunction &function, MBasicBlock &block,
   }
 
   std::vector<size_t> ready;
-  for (size_t i = 0; i < readers.size(); ++i)
+  for (size_t i = 0; i < readers.size(); ++i) {
     if (readers[i] == 0)
       ready.push_back(i);
+  }
   auto release = [&](const MOperand &src) {
-    if (src.kind == OperandKind::VirtualReg) {
-      auto it = writer.find(src.reg.id);
-      if (it != writer.end() && --readers[it->second] == 0)
-        ready.push_back(it->second);
-    }
+    if (src.kind != OperandKind::VirtualReg)
+      return;
+    auto it = writer.find(src.reg.id);
+    if (it != writer.end() && --readers[it->second] == 0)
+      ready.push_back(it->second);
   };
+
   size_t nextCycle = 0;
   while (!writer.empty()) {
     if (ready.empty()) {
@@ -206,8 +226,11 @@ public:
         labelPrefix_("L_f" + std::to_string(functionId) + "_b") {}
 
   void run(const ir::Function &function) {
+    // Number source blocks first. Edge trampolines are appended as needed.
     for (const auto &block : function.getBlocks())
       blocks_.emplace(block.get(), newBlock());
+
+    // The first cdecl argument follows saved EBP and the return address.
     for (const auto &arg : function.getArgs()) {
       if (arg->hasUses())
         emit(MOpcode::Mov,
@@ -217,10 +240,8 @@ public:
       current_ = blocks_.at(block.get());
       const auto *fused = fusedComparison(*block);
       for (const auto &inst : block->getInstructions()) {
-        if (const auto *branch = dynamic_cast<ir::BranchInst *>(inst.get()))
-          lowerBranch(*branch, fused);
-        else if (inst.get() != fused)
-          lowerInstruction(*inst);
+        if (inst.get() != fused)
+          lowerInstruction(*inst, fused);
       }
     }
   }
@@ -238,8 +259,8 @@ private:
         {op, std::move(operands), cond, returnsValue});
   }
 
-  // Allocate even forward references (in particular, loop-carried values)
-  // a single stable register identity throughout the function.
+  // Loop-carried values can be referenced before their definitions. Give
+  // each one a stable virtual register on first use.
   MOperand value(const ir::Value *v) {
     if (const auto *integer = dynamic_cast<const ir::ConstantInt *>(v))
       return MOperand::imm(integer->getValue());
@@ -268,6 +289,29 @@ private:
     if (const auto *global = dynamic_cast<const ir::GlobalVariable *>(ptr))
       return MOperand::globalMem(global->getName());
     return MOperand::mem(inRegister(value(ptr)).reg);
+  }
+
+  void lowerAlloca(const ir::AllocaInst &alloc) {
+    auto object = staticArrays_.find(&alloc);
+    if (object != staticArrays_.end()) {
+      operands_.emplace(&alloc, MOperand::globalAddr(object->second));
+      return;
+    }
+    const auto bytes = alloc.getAllocatedType()->sizeInBytes();
+    emit(MOpcode::Lea, {value(&alloc), out_.allocateStack(bytes)});
+  }
+
+  void lowerDivRem(const MOperand &dst, const MOperand &lhs,
+                   const MOperand &rhs, bool remainder) {
+    // IDIV consumes EDX:EAX and leaves the quotient in EAX, remainder in EDX.
+    const auto eax = MOperand::physical(PhysReg::EAX);
+    const auto ecx = MOperand::physical(PhysReg::ECX);
+    emit(MOpcode::Mov, {eax, lhs});
+    emit(MOpcode::Cdq);
+    emit(MOpcode::Mov, {ecx, rhs});
+    emit(MOpcode::Idiv, {ecx});
+    emit(MOpcode::Mov,
+         {dst, remainder ? MOperand::physical(PhysReg::EDX) : eax});
   }
 
   void lowerDivRemByPowerOfTwo(const MOperand &dst, const MOperand &lhs,
@@ -303,19 +347,11 @@ private:
       shift = powerOfTwoShift(rhs.value);
     }
     if (op == ir::OpCode::SDiv || op == ir::OpCode::SRem) {
-      if (shift) {
-        lowerDivRemByPowerOfTwo(dst, lhs, shift, op == ir::OpCode::SRem);
-        return;
-      }
-      const auto eax = MOperand::physical(PhysReg::EAX);
-      const auto ecx = MOperand::physical(PhysReg::ECX);
-      emit(MOpcode::Mov, {eax, lhs});
-      emit(MOpcode::Cdq);
-      emit(MOpcode::Mov, {ecx, rhs});
-      emit(MOpcode::Idiv, {ecx});
-      emit(MOpcode::Mov,
-           {dst,
-            op == ir::OpCode::SDiv ? eax : MOperand::physical(PhysReg::EDX)});
+      const bool remainder = op == ir::OpCode::SRem;
+      if (shift)
+        lowerDivRemByPowerOfTwo(dst, lhs, shift, remainder);
+      else
+        lowerDivRem(dst, lhs, rhs, remainder);
       return;
     }
 
@@ -330,31 +366,35 @@ private:
       emit(MOpcode::Imul, {dst, rhs});
   }
 
-  bool foldsIntoMemory(const ir::GetElementPtrInst &gep) const {
-    if (gep.getUsers().size() != 1)
-      return false;
-    auto *user = dynamic_cast<const ir::Instruction *>(*gep.getUsers().begin());
-    return user && user->getParent() == gep.getParent() &&
-           (user->getOpCode() == ir::OpCode::Load ||
-            (user->getOpCode() == ir::OpCode::Store &&
-             user->getOperand(1) == &gep));
+  MReg scaleIndex(const MOperand &index, uint32_t stride) {
+    auto scaled = out_.newVReg();
+    if (int shift = powerOfTwoShift(stride)) {
+      emit(MOpcode::Mov, {scaled, index});
+      emit(MOpcode::Shl, {scaled, MOperand::imm(shift)});
+    } else {
+      emit(MOpcode::Imul,
+           {scaled, index, MOperand::imm(ir::signedI32(stride))});
+    }
+    return scaled.reg;
   }
 
   void lowerGEP(const ir::GetElementPtrInst &gep) {
     auto base = value(gep.getOperand(0));
-    ir::Type *element = gep.getSourceElementType();
+    const ir::Type *element = gep.getSourceElementType();
+    // Compute offsets modulo 2^32, including backward steps from an interior
+    // pointer. The final displacement is printed as a signed value.
     uint32_t offset = 0;
     std::optional<MReg> index;
     int scale = 1;
     auto address = [&] {
-      return MOperand::mem(inRegister(base).reg, displacement(offset), index,
+      return MOperand::mem(inRegister(base).reg, ir::signedI32(offset), index,
                            scale);
     };
     for (size_t i = 1; i < gep.getNumOperands(); ++i) {
       if (i > 1)
-        element = static_cast<ir::ArrayType *>(element)->getElementType();
-      auto stride = static_cast<uint32_t>(element->sizeInBytes());
-      auto term = value(gep.getOperand(i));
+        element = static_cast<const ir::ArrayType *>(element)->getElementType();
+      const auto stride = static_cast<uint32_t>(element->sizeInBytes());
+      const auto term = value(gep.getOperand(i));
       if (term.kind == OperandKind::Imm32) {
         offset += static_cast<uint32_t>(term.value) * stride;
         continue;
@@ -371,22 +411,14 @@ private:
         index = term.reg;
         scale = static_cast<int>(stride);
       } else {
-        auto scaled = out_.newVReg();
-        if (int shift = powerOfTwoShift(stride)) {
-          emit(MOpcode::Mov, {scaled, term});
-          emit(MOpcode::Shl, {scaled, MOperand::imm(shift)});
-        } else {
-          emit(MOpcode::Imul,
-               {scaled, term, MOperand::imm(displacement(stride))});
-        }
-        index = scaled.reg;
+        index = scaleIndex(term, stride);
         scale = 1;
       }
     }
     if (foldsIntoMemory(gep)) {
       auto operand = base.kind == OperandKind::GlobalAddr
                          ? MOperand::globalMem(
-                               base.symbol, displacement(offset), index, scale)
+                               base.symbol, ir::signedI32(offset), index, scale)
                          : address();
       foldedAddresses_.emplace(&gep, std::move(operand));
     } else if (!index && !offset) {
@@ -405,8 +437,8 @@ private:
     for (size_t i = call.getNumArgs(); i > 0; --i)
       emit(MOpcode::Push, {value(call.getOperand(i - 1))});
     const bool returnsValue = !call.getType()->isVoid();
-    emit(MOpcode::Call, {MOperand::label(symbol(*call.getCallee()))}, Cond::E,
-         returnsValue);
+    emit(MOpcode::Call, {MOperand::label(functionSymbol(*call.getCallee()))},
+         Cond::E, returnsValue);
     if (call.getNumArgs())
       emit(MOpcode::Add, {MOperand::physical(PhysReg::ESP),
                           MOperand::imm(4 * call.getNumArgs())});
@@ -414,20 +446,12 @@ private:
       emit(MOpcode::Mov, {value(&call), MOperand::physical(PhysReg::EAX)});
   }
 
-  void lowerInstruction(const ir::Instruction &inst) {
+  void lowerInstruction(const ir::Instruction &inst,
+                        const ir::ICmpInst *fused) {
     switch (inst.getOpCode()) {
-    case ir::OpCode::Alloca: {
-      auto object = staticArrays_.find(&inst);
-      if (object != staticArrays_.end()) {
-        operands_.emplace(&inst, MOperand::globalAddr(object->second));
-        break;
-      }
-      const auto *type =
-          static_cast<const ir::AllocaInst &>(inst).getAllocatedType();
-      emit(MOpcode::Lea,
-           {value(&inst), out_.allocateStack(type->sizeInBytes())});
+    case ir::OpCode::Alloca:
+      lowerAlloca(static_cast<const ir::AllocaInst &>(inst));
       break;
-    }
     case ir::OpCode::Load:
       emit(MOpcode::Mov, {value(&inst), memory(inst.getOperand(0))});
       break;
@@ -467,7 +491,8 @@ private:
     case ir::OpCode::Phi:
       break; // The incoming edges define this value.
     case ir::OpCode::Br:
-      throw std::logic_error("branch requires edge lowering");
+      lowerBranch(static_cast<const ir::BranchInst &>(inst), fused);
+      break;
     }
   }
 
@@ -483,25 +508,25 @@ private:
       const auto *phi = dynamic_cast<const ir::PhiInst *>(inst.get());
       if (!phi)
         break;
-      size_t i = 0;
-      while (i < phi->getNumIncoming() &&
-             phi->getIncomingBlock(i) != br.getParent())
-        ++i;
-      if (i == phi->getNumIncoming())
+      const auto incoming = phi->findIncomingIndex(br.getParent());
+      if (!incoming)
         throw std::logic_error("missing phi predecessor");
       auto dst = value(phi);
-      auto src = value(phi->getIncomingValue(i));
+      auto src = value(phi->getIncomingValue(*incoming));
       if (!(src == dst))
         copies.push_back({dst, src});
     }
 
-    // An unconditional edge can execute its copies just before its jump.
-    // Conditional arms need private blocks so only the taken copies execute.
-    size_t edge = br.isConditional() ? newBlock() : current_;
-    emitCopies(out_, out_.blocks[edge], std::move(copies));
-    if (!br.isConditional())
+    if (!br.isConditional()) {
+      emitCopies(out_, out_.blocks[current_], std::move(copies));
       return destination;
+    }
+
+    // Split conditional edges with a trampoline. Even on a critical edge
+    // the copies must run only when this particular arm is taken.
+    const size_t edge = newBlock();
     auto &trampoline = out_.blocks[edge];
+    emitCopies(out_, trampoline, std::move(copies));
     trampoline.insts.push_back(
         {MOpcode::Jmp, {MOperand::label(out_.blocks[destination].label)}});
     trampoline.successors = {destination};
@@ -536,6 +561,7 @@ private:
   std::unordered_map<const ir::Value *, MOperand> foldedAddresses_;
   size_t current_ = 0;
 };
+
 } // namespace
 
 MModule CodeGen::lower(const ir::Module &module) {
@@ -544,21 +570,22 @@ MModule CodeGen::lower(const ir::Module &module) {
     MGlobal data{global->getName(), global->getValueType()->sizeInBytes() / 4};
     if (!global->isZeroInitialized()) {
       data.values.reserve(data.elementCount);
-      flatten(*global->getInitializer(), data.values);
+      flattenInitializer(*global->getInitializer(), data.values);
     }
     result.globals.push_back(std::move(data));
   }
   const auto staticArrays = allocateStaticArrays(module, result);
   for (const auto &function : module.getFunctions()) {
     if (function->isDeclaration()) {
-      result.externs.push_back(symbol(*function));
+      result.externs.push_back(functionSymbol(*function));
     } else {
       const size_t id = result.functions.size();
-      result.functions.push_back({symbol(*function)});
+      result.functions.push_back({functionSymbol(*function)});
       FunctionLowering(result.functions.back(), id, staticArrays)
           .run(*function);
     }
   }
   return result;
 }
+
 } // namespace sysy::backend

@@ -1,12 +1,23 @@
 #include "Mem2RegPass.h"
 #include "DeadCodeElimPass.h"
-#include <set>
 #include "ir/Module.h"
+
+#include <cstddef>
+#include <memory>
+#include <optional>
+#include <set>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
 
 namespace sysy::opt {
 using namespace ir;
+
 namespace {
+
 using Blocks = std::vector<BasicBlock *>;
+using BlockIds = std::vector<size_t>;
 
 void postorder(BasicBlock *block, std::unordered_set<BasicBlock *> &seen,
                Blocks &order) {
@@ -17,11 +28,45 @@ void postorder(BasicBlock *block, std::unordered_set<BasicBlock *> &seen,
   order.push_back(block);
 }
 
-// All indices are reverse-postorder numbers. Walking an idom link always
-// decreases the index, so two ancestor chains can be intersected by rank.
+// Reverse-postorder numbers decrease along immediate dominator links.
+size_t commonDominator(size_t left, size_t right, const BlockIds &idom) {
+  while (left != right) {
+    if (left > right)
+      left = idom[left];
+    else
+      right = idom[right];
+  }
+  return left;
+}
+
+BlockIds immediateDominators(const std::vector<BlockIds> &preds) {
+  const size_t unknown = preds.size();
+  BlockIds idom(preds.size(), unknown);
+  idom[0] = 0;
+  bool changed;
+  do {
+    changed = false;
+    for (size_t i = 1; i < preds.size(); ++i) {
+      size_t common = unknown;
+      for (auto pred : preds[i]) {
+        if (idom[pred] == unknown)
+          continue;
+        common = common == unknown ? pred : commonDominator(common, pred, idom);
+      }
+      if (idom[i] != common) {
+        idom[i] = common;
+        changed = true;
+      }
+    }
+  } while (changed);
+  return idom;
+}
+
 struct Dominators {
   Blocks blocks;
-  std::vector<std::vector<size_t>> preds, children, frontier;
+  std::vector<BlockIds> preds;
+  std::vector<BlockIds> children;
+  std::vector<BlockIds> frontier;
   std::unordered_map<BasicBlock *, size_t> index;
 
   explicit Dominators(const Blocks &order)
@@ -31,43 +76,17 @@ struct Dominators {
         frontier(blocks.size()) {
     for (size_t i = 0; i < blocks.size(); ++i)
       index.emplace(blocks[i], i);
-    for (size_t i = 0; i < blocks.size(); ++i)
+    for (size_t i = 0; i < blocks.size(); ++i) {
       for (auto *succ : blocks[i]->getSuccessors())
         preds[index.at(succ)].push_back(i);
+    }
 
-    size_t unknown = blocks.size();
-    std::vector<size_t> idom(blocks.size(), unknown);
-    idom[0] = 0;
-    bool changed;
-    do {
-      changed = false;
-      for (size_t i = 1; i < blocks.size(); ++i) {
-        size_t common = unknown;
-        for (auto pred : preds[i]) {
-          if (idom[pred] == unknown)
-            continue;
-          if (common == unknown) {
-            common = pred;
-            continue;
-          }
-          while (common != pred) {
-            if (pred > common)
-              pred = idom[pred];
-            else
-              common = idom[common];
-          }
-        }
-        if (idom[i] != common) {
-          idom[i] = common;
-          changed = true;
-        }
-      }
-    } while (changed);
-
+    const auto idom = immediateDominators(preds);
     for (size_t i = 1; i < blocks.size(); ++i) {
       children[idom[i]].push_back(i);
       if (preds[i].size() < 2)
         continue;
+      // For each join, walk only the unvisited part of each ancestor chain.
       for (auto pred : preds[i]) {
         while (pred != idom[i]) {
           auto &joins = frontier[pred];
@@ -81,7 +100,7 @@ struct Dominators {
   }
 };
 
-bool promotable(AllocaInst &slot) {
+bool isPromotable(const AllocaInst &slot) {
   auto *type = slot.getAllocatedType();
   if (!type->isInt32() && !type->isPointer())
     return false;
@@ -99,114 +118,145 @@ bool promotable(AllocaInst &slot) {
 struct Slot {
   AllocaInst *alloca;
   std::vector<Value *> values;
+  // Visit definitions in a stable order so phi names remain reproducible.
   std::set<size_t> definitions;
   std::unordered_set<size_t> liveIn;
 };
 
-struct Promotion {
-  Dominators &dom;
-  std::vector<Slot> slots;
-  std::unordered_map<Value *, size_t> slotIndex;
-  using Merge = std::pair<PhiInst *, size_t>;
-  std::vector<std::vector<Merge>> merges;
-
-  Promotion(Dominators &dom, Module &module)
-      : dom(dom), merges(dom.blocks.size()) {
+class Promotion {
+public:
+  Promotion(const Dominators &dom, Module &module)
+      : dom_(dom), merges_(dom.blocks.size()) {
     for (auto &inst : dom.blocks.front()->getInstructions()) {
       auto *alloca = dynamic_cast<AllocaInst *>(inst.get());
-      if (!alloca || !promotable(*alloca))
+      if (!alloca || !isPromotable(*alloca))
         continue;
       auto *type = alloca->getAllocatedType();
       Value *zero = type->isPointer()
                         ? static_cast<Value *>(module.getZero(type))
                         : module.getContext().getInt32(0);
-      slotIndex.emplace(alloca, slots.size());
-      slots.push_back({alloca, {zero}, {}, {}});
+      slotIndex_.emplace(alloca, slots_.size());
+      slots_.push_back({alloca, {zero}, {}, {}});
     }
   }
 
-  void placePhis() {
+  bool run() {
+    if (slots_.empty())
+      return false;
+    collectAccesses();
+    for (size_t i = 0; i < slots_.size(); ++i) {
+      propagateLiveness(slots_[i]);
+      placePhis(i);
+    }
+    rename(0);
+    for (auto &slot : slots_)
+      slot.alloca->eraseFromParent();
+    return true;
+  }
+
+private:
+  std::optional<size_t> accessedSlot(const Instruction &inst) const {
+    const auto op = inst.getOpCode();
+    if (op != OpCode::Load && op != OpCode::Store)
+      return std::nullopt;
+    auto *address = inst.getOperand(op == OpCode::Store ? 1 : 0);
+    auto it = slotIndex_.find(address);
+    if (it == slotIndex_.end())
+      return std::nullopt;
+    return it->second;
+  }
+
+  void collectAccesses() {
     // A load before the block's first store needs the incoming value.
-    for (size_t i = 0; i < dom.blocks.size(); ++i) {
-      for (auto &inst : dom.blocks[i]->getInstructions()) {
-        auto op = inst->getOpCode();
-        if (op != OpCode::Load && op != OpCode::Store)
+    for (size_t i = 0; i < dom_.blocks.size(); ++i) {
+      for (auto &inst : dom_.blocks[i]->getInstructions()) {
+        auto slotId = accessedSlot(*inst);
+        if (!slotId)
           continue;
-        auto it = slotIndex.find(inst->getOperand(op == OpCode::Store ? 1 : 0));
-        if (it == slotIndex.end())
-          continue;
-        auto &slot = slots[it->second];
-        if (op == OpCode::Store)
+        auto &slot = slots_[*slotId];
+        if (inst->getOpCode() == OpCode::Store)
           slot.definitions.insert(i);
         else if (!slot.definitions.count(i))
           slot.liveIn.insert(i);
       }
     }
-    for (size_t s = 0; s < slots.size(); ++s) {
-      auto &slot = slots[s];
-      std::vector<size_t> work(slot.liveIn.begin(), slot.liveIn.end());
-      while (!work.empty()) {
-        auto i = work.back();
-        work.pop_back();
-        for (auto pred : dom.preds[i])
-          if (!slot.definitions.count(pred) && slot.liveIn.insert(pred).second)
-            work.push_back(pred);
-      }
-      work.assign(slot.definitions.begin(), slot.definitions.end());
-      std::unordered_set<size_t> placed;
-      while (!work.empty()) {
-        auto i = work.back();
-        work.pop_back();
-        for (auto join : dom.frontier[i]) {
-          if (!slot.liveIn.count(join) || !placed.insert(join).second)
-            continue;
-          auto *block = dom.blocks[join];
-          auto phi =
-              std::make_unique<PhiInst>(slot.alloca->getAllocatedType(),
-                                        block->getParent()->nextValueName());
-          merges[join].emplace_back(phi.get(), s);
-          block->insertFront(std::move(phi));
-          if (!slot.definitions.count(join))
-            work.push_back(join);
-        }
+  }
+
+  void propagateLiveness(Slot &slot) const {
+    BlockIds work(slot.liveIn.begin(), slot.liveIn.end());
+    while (!work.empty()) {
+      auto i = work.back();
+      work.pop_back();
+      for (auto pred : dom_.preds[i]) {
+        if (!slot.definitions.count(pred) && slot.liveIn.insert(pred).second)
+          work.push_back(pred);
       }
     }
   }
 
-  void rename(size_t i) {
-    auto *block = dom.blocks[i];
+  void placePhis(size_t slotId) {
+    const auto &slot = slots_[slotId];
+    BlockIds work(slot.definitions.begin(), slot.definitions.end());
+    std::unordered_set<size_t> placed;
+    while (!work.empty()) {
+      auto i = work.back();
+      work.pop_back();
+      for (auto join : dom_.frontier[i]) {
+        if (!slot.liveIn.count(join) || !placed.insert(join).second)
+          continue;
+        auto *block = dom_.blocks[join];
+        auto phi =
+            std::make_unique<PhiInst>(slot.alloca->getAllocatedType(),
+                                      block->getParent()->nextValueName());
+        merges_[join].emplace_back(phi.get(), slotId);
+        block->insertFront(std::move(phi));
+        // A new phi can itself require phis at further joins.
+        if (!slot.definitions.count(join))
+          work.push_back(join);
+      }
+    }
+  }
+
+  // A definition stays on its slot's stack for the entire dominated subtree.
+  void rename(size_t blockId) {
+    auto *block = dom_.blocks[blockId];
     std::vector<size_t> pushed;
-    auto define = [&](size_t s, Value *value) {
-      slots[s].values.push_back(value);
-      pushed.push_back(s);
+    auto define = [&](size_t slotId, Value *value) {
+      slots_[slotId].values.push_back(value);
+      pushed.push_back(slotId);
     };
-    for (auto [phi, s] : merges[i])
-      define(s, phi);
+    for (auto [phi, slotId] : merges_[blockId])
+      define(slotId, phi);
+
     std::vector<Instruction *> erased;
     for (auto &inst : block->getInstructions()) {
-      auto op = inst->getOpCode();
-      if (op != OpCode::Load && op != OpCode::Store)
+      auto slotId = accessedSlot(*inst);
+      if (!slotId)
         continue;
-      auto it = slotIndex.find(inst->getOperand(op == OpCode::Store ? 1 : 0));
-      if (it == slotIndex.end())
-        continue;
-      auto s = it->second;
-      if (op == OpCode::Load)
-        inst->replaceAllUsesWith(slots[s].values.back());
+      if (inst->getOpCode() == OpCode::Load)
+        inst->replaceAllUsesWith(slots_[*slotId].values.back());
       else
-        define(s, inst->getOperand(0));
+        define(*slotId, inst->getOperand(0));
       erased.push_back(inst.get());
     }
     for (auto *inst : erased)
       inst->eraseFromParent();
-    for (auto *succ : block->getSuccessors())
-      for (auto [phi, s] : merges[dom.index.at(succ)])
-        phi->addIncoming(slots[s].values.back(), block);
-    for (auto child : dom.children[i])
+
+    for (auto *succ : block->getSuccessors()) {
+      for (auto [phi, slotId] : merges_[dom_.index.at(succ)])
+        phi->addIncoming(slots_[slotId].values.back(), block);
+    }
+    for (auto child : dom_.children[blockId])
       rename(child);
-    for (auto s : pushed)
-      slots[s].values.pop_back();
+    for (auto slotId : pushed)
+      slots_[slotId].values.pop_back();
   }
+
+  using Merge = std::pair<PhiInst *, size_t>;
+  const Dominators &dom_;
+  std::vector<Slot> slots_;
+  std::unordered_map<Value *, size_t> slotIndex_;
+  std::vector<std::vector<Merge>> merges_;
 };
 
 bool promote(Function &function, Module &module) {
@@ -216,6 +266,8 @@ bool promote(Function &function, Module &module) {
   postorder(function.getEntryBlock(), seen, order);
   if (order.size() != function.getBlocks().size())
     changed |= DeadCodeElimPass::pruneUnreachable(function);
+
+  // Merge parallel edges before computing predecessors and phi inputs.
   for (auto *block : order) {
     auto *br = dynamic_cast<BranchInst *>(block->getTerminator());
     if (br && br->isConditional() &&
@@ -224,23 +276,20 @@ bool promote(Function &function, Module &module) {
       changed = true;
     }
   }
-  Dominators dom(order);
-  Promotion promotion(dom, module);
-  if (promotion.slots.empty())
-    return changed;
-  promotion.placePhis();
-  promotion.rename(0);
-  for (auto &slot : promotion.slots)
-    slot.alloca->eraseFromParent();
-  return true;
+  const Dominators dom(order);
+  changed |= Promotion(dom, module).run();
+  return changed;
 }
+
 } // namespace
 
 bool Mem2RegPass::run(Module &module) {
   bool changed = false;
-  for (auto &function : module.getFunctions())
+  for (auto &function : module.getFunctions()) {
     if (!function->isDeclaration())
       changed |= promote(*function, module);
+  }
   return changed;
 }
+
 } // namespace sysy::opt

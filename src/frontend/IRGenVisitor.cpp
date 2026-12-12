@@ -1,11 +1,18 @@
 #include "IRGenVisitor.h"
+#include "InitValFlattener.h"
+#include "ir/Module.h"
+
 #include <limits>
 #include <stdexcept>
+#include <string>
+#include <unordered_map>
+#include <utility>
 
 namespace sysy::frontend {
 using namespace ir;
 
 namespace {
+
 size_t dimension(int32_t n) {
   if (n <= 0)
     throw std::invalid_argument("array dimension must be positive");
@@ -18,6 +25,21 @@ Type *arrayType(IRContext &ctx, const std::vector<size_t> &dims) {
     type = ctx.getArrayType(type, *it);
   return type;
 }
+
+// A loop keeps large, sparse initializers compact. Dynamic slots still need
+// their expressions evaluated exactly once, in source order.
+bool needsZeroFill(const std::vector<int32_t> &values,
+                   const std::vector<SysYParser::ExpContext *> &dynamic) {
+  constexpr size_t inlineLimit = 16;
+  if (values.size() <= inlineLimit)
+    return false;
+  for (size_t i = 0; i < values.size(); ++i) {
+    if (values[i] == 0 && (dynamic.empty() || !dynamic[i]))
+      return true;
+  }
+  return false;
+}
+
 } // namespace
 
 IRGenVisitor::IRGenVisitor(Module &module)
@@ -39,12 +61,13 @@ IRGenVisitor::IRGenVisitor(Module &module)
 }
 
 std::any IRGenVisitor::visitCompUnit(SysYParser::CompUnitContext *ctx) {
-  // Resolve signatures against preceding declarations before lowering bodies.
+  // Array parameter extents may depend on preceding global declarations.
   for (auto *child : ctx->children) {
-    if (auto *decl = dynamic_cast<SysYParser::DeclContext *>(child))
+    if (auto *decl = dynamic_cast<SysYParser::DeclContext *>(child)) {
       visit(decl);
-    else if (auto *fn = dynamic_cast<SysYParser::FuncDefContext *>(child))
+    } else if (auto *fn = dynamic_cast<SysYParser::FuncDefContext *>(child)) {
       declareFunction(fn);
+    }
   }
   for (auto *fn : ctx->funcDef())
     visitFuncDef(fn);
@@ -75,25 +98,29 @@ void IRGenVisitor::declareFunction(SysYParser::FuncDefContext *ctx) {
   symbols_.defineFunc(name, {fn, result->isVoid(), std::move(paramDims)});
 }
 
+void IRGenVisitor::bindParameters(SysYParser::FuncFParamsContext *params,
+                                  const FuncSymbol &function) {
+  const auto declarations = params->funcFParam();
+  for (size_t i = 0; i < declarations.size(); ++i) {
+    auto *arg = function.func->getArg(i);
+    VarSymbol symbol;
+    symbol.valueType = arg->getType();
+    symbol.addr = builder_.createEntryAlloca(function.func, symbol.valueType);
+    symbol.dims = function.paramDims[i];
+    symbol.isParamArray = !symbol.dims.empty();
+    builder_.createStore(arg, symbol.addr);
+    symbols_.defineVar(declarations[i]->IDENT()->getText(), std::move(symbol));
+  }
+}
+
 std::any IRGenVisitor::visitFuncDef(SysYParser::FuncDefContext *ctx) {
-  auto &fn = symbols_.lookupFunc(ctx->IDENT()->getText());
+  const auto &fn = symbols_.lookupFunc(ctx->IDENT()->getText());
   currentFunc_ = fn.func;
   builder_.setInsertPoint(currentFunc_->createBasicBlock());
   symbols_.enterScope();
-  if (auto *params = ctx->funcFParams()) {
-    size_t i = 0;
-    for (auto *param : params->funcFParam()) {
-      auto *arg = currentFunc_->getArg(i);
-      VarSymbol symbol;
-      symbol.valueType = arg->getType();
-      symbol.addr = builder_.createEntryAlloca(currentFunc_, symbol.valueType);
-      symbol.dims = fn.paramDims[i++];
-      symbol.isParamArray = !symbol.dims.empty();
-      builder_.createStore(arg, symbol.addr);
-      symbols_.defineVar(param->IDENT()->getText(), std::move(symbol));
-    }
-  }
-  blockItems(ctx->block());
+  if (auto *params = ctx->funcFParams())
+    bindParameters(params, fn);
+  genBlockItems(ctx->block());
   if (!builder_.getInsertBlock()->isTerminated()) {
     if (fn.isVoid)
       builder_.createRetVoid();
@@ -106,12 +133,13 @@ std::any IRGenVisitor::visitFuncDef(SysYParser::FuncDefContext *ctx) {
   return {};
 }
 
-VarSymbol IRGenVisitor::variable(
+VarSymbol IRGenVisitor::makeVariable(
     const std::vector<SysYParser::ConstExpContext *> &extents) {
   VarSymbol symbol;
   for (auto *extent : extents)
     symbol.dims.push_back(dimension(constants_.evaluate(extent)));
   symbol.valueType = arrayType(ctx_, symbol.dims);
+  // Allocate once even inside a loop, but initialize at the declaration.
   if (!symbols_.isGlobalScope())
     symbol.addr = builder_.createEntryAlloca(currentFunc_, symbol.valueType);
   return symbol;
@@ -119,16 +147,17 @@ VarSymbol IRGenVisitor::variable(
 
 std::any IRGenVisitor::visitConstDef(SysYParser::ConstDefContext *ctx) {
   auto name = ctx->IDENT()->getText();
-  auto symbol = variable(ctx->constExp());
+  auto symbol = makeVariable(ctx->constExp());
   symbol.isConst = true;
   auto values =
       InitValFlattener::flatten(ctx->constInitVal(), symbol.dims, constants_);
-  if (symbols_.isGlobalScope())
-    symbol.addr = module_.addGlobalVariable(
-        name, symbol.valueType, true,
-        InitValFlattener::buildConstant(module_, symbol.valueType, values));
-  else
+  if (symbols_.isGlobalScope()) {
+    auto *init =
+        InitValFlattener::buildConstant(module_, symbol.valueType, values);
+    symbol.addr = module_.addGlobalVariable(name, symbol.valueType, true, init);
+  } else {
     initializeLocal(symbol, values, {});
+  }
   if (symbol.dims.empty())
     symbol.constVal = values.front();
   else
@@ -139,7 +168,8 @@ std::any IRGenVisitor::visitConstDef(SysYParser::ConstDefContext *ctx) {
 
 std::any IRGenVisitor::visitVarDef(SysYParser::VarDefContext *ctx) {
   auto name = ctx->IDENT()->getText();
-  auto &symbol = symbols_.defineVar(name, variable(ctx->constExp()));
+  auto &symbol = symbols_.defineVar(name, makeVariable(ctx->constExp()));
+  const bool global = symbols_.isGlobalScope();
   std::vector<SysYParser::ExpContext *> exprs;
   std::vector<int32_t> values;
   if (auto *init = ctx->initVal()) {
@@ -148,22 +178,23 @@ std::any IRGenVisitor::visitVarDef(SysYParser::VarDefContext *ctx) {
     for (size_t i = 0; i < exprs.size(); ++i) {
       if (!exprs[i])
         continue;
-      if (symbols_.isGlobalScope())
+      if (global) {
         values[i] = constants_.evaluate(exprs[i]);
-      else if (auto value = constants_.tryEvaluate(exprs[i])) {
+      } else if (auto value = constants_.tryEvaluate(exprs[i])) {
         values[i] = *value;
         exprs[i] = nullptr;
       }
     }
   }
-  if (symbols_.isGlobalScope()) {
-    Constant *init = values.empty() ? nullptr
-                                    : InitValFlattener::buildConstant(
-                                          module_, symbol.valueType, values);
+  if (global) {
+    Constant *init = nullptr;
+    if (!values.empty())
+      init = InitValFlattener::buildConstant(module_, symbol.valueType, values);
     symbol.addr =
         module_.addGlobalVariable(name, symbol.valueType, false, init);
-  } else if (!values.empty())
+  } else if (!values.empty()) {
     initializeLocal(symbol, values, exprs);
+  }
   return {};
 }
 
@@ -175,22 +206,13 @@ void IRGenVisitor::initializeLocal(
   if (!symbol.dims.empty())
     base = builder_.createGEP(
         base, std::vector<Value *>(symbol.dims.size() + 1, zero));
-  auto exprAt = [&](size_t i) {
-    return dynamic.empty() ? nullptr : dynamic[i];
-  };
-  bool cleared = false;
-  if (values.size() > 16) {
-    for (size_t i = 0; i < values.size(); ++i) {
-      if (!values[i] && !exprAt(i)) {
-        zeroFill(base, values.size());
-        cleared = true;
-        break;
-      }
-    }
-  }
+  const bool cleared = needsZeroFill(values, dynamic);
+  if (cleared)
+    zeroFill(base, values.size());
+
   for (size_t i = 0; i < values.size(); ++i) {
-    auto *expr = exprAt(i);
-    if (cleared && !expr && !values[i])
+    auto *expr = dynamic.empty() ? nullptr : dynamic[i];
+    if (cleared && !expr && values[i] == 0)
       continue;
     auto *value = expr ? gen(expr) : ctx_.getInt32(values[i]);
     auto *dest = symbol.dims.empty()
@@ -209,12 +231,14 @@ void IRGenVisitor::zeroFill(Value *base, size_t size) {
   auto *end = currentFunc_->createBasicBlock();
   auto *zero = ctx_.getInt32(0);
   builder_.createBr(test);
+
   builder_.setInsertPoint(test);
   auto *index = builder_.createPhi(ctx_.getInt32Type());
   index->addIncoming(zero, start);
-  builder_.createCondBr(
-      builder_.createICmp(ICmpPred::SLT, index, ctx_.getInt32(size)), body,
-      end);
+  auto *inBounds =
+      builder_.createICmp(ICmpPred::SLT, index, ctx_.getInt32(size));
+  builder_.createCondBr(inBounds, body, end);
+
   builder_.setInsertPoint(body);
   builder_.createStore(zero, builder_.createGEP(base, {index}));
   index->addIncoming(builder_.createAdd(index, ctx_.getInt32(1)), body);
@@ -222,7 +246,7 @@ void IRGenVisitor::zeroFill(Value *base, size_t size) {
   builder_.setInsertPoint(end);
 }
 
-void IRGenVisitor::blockItems(SysYParser::BlockContext *ctx) {
+void IRGenVisitor::genBlockItems(SysYParser::BlockContext *ctx) {
   for (auto *item : ctx->blockItem()) {
     if (builder_.getInsertBlock()->isTerminated())
       break;
@@ -238,62 +262,79 @@ void IRGenVisitor::branchIfOpen(BasicBlock *target) {
 std::any IRGenVisitor::visitStmt(SysYParser::StmtContext *ctx) {
   if (auto *block = ctx->block()) {
     symbols_.enterScope();
-    blockItems(block);
+    genBlockItems(block);
     symbols_.exitScope();
   } else if (ctx->IF()) {
-    auto *yes = currentFunc_->createBasicBlock();
-    auto *end = currentFunc_->createBasicBlock();
-    auto *no = ctx->ELSE() ? currentFunc_->createBasicBlock() : end;
-    genCond(ctx->cond(), yes, no);
-    builder_.setInsertPoint(yes);
-    visitStmt(ctx->stmt(0));
-    branchIfOpen(end);
-    if (ctx->ELSE()) {
-      builder_.setInsertPoint(no);
-      visitStmt(ctx->stmt(1));
-      branchIfOpen(end);
-    }
-    builder_.setInsertPoint(end);
+    genIf(ctx);
   } else if (ctx->WHILE()) {
-    auto *test = currentFunc_->createBasicBlock();
-    auto *body = currentFunc_->createBasicBlock();
-    auto *end = currentFunc_->createBasicBlock();
-    builder_.createBr(test);
-    builder_.setInsertPoint(test);
-    genCond(ctx->cond(), body, end);
-    builder_.setInsertPoint(body);
-    loops_.emplace_back(test, end);
-    visitStmt(ctx->stmt(0));
-    loops_.pop_back();
-    branchIfOpen(test);
-    builder_.setInsertPoint(end);
+    genWhile(ctx);
   } else if (ctx->BREAK() || ctx->CONTINUE()) {
     if (loops_.empty())
       throw std::invalid_argument("loop jump outside loop");
-    builder_.createBr(ctx->BREAK() ? loops_.back().second
-                                   : loops_.back().first);
+    const auto &loop = loops_.back();
+    builder_.createBr(ctx->BREAK() ? loop.onBreak : loop.onContinue);
   } else if (ctx->RETURN()) {
-    auto *result = currentFunc_->getFunctionType()->getReturnType();
-    auto *value = ctx->exp() ? gen(ctx->exp()) : nullptr;
-    if ((value && value->getType() != result) || (!value && !result->isVoid()))
-      throw std::invalid_argument("return type does not match function");
-    if (value)
-      builder_.createRet(value);
-    else
-      builder_.createRetVoid();
+    genReturn(ctx->exp());
   } else if (auto *lval = ctx->lVal()) {
-    auto &symbol = symbols_.lookupVar(lval->IDENT()->getText());
+    const auto &symbol = symbols_.lookupVar(lval->IDENT()->getText());
     if (symbol.isConst || lval->exp().size() != symbol.dims.size())
       throw std::invalid_argument("assignment requires a mutable scalar");
     auto *dest = address(lval, symbol);
     builder_.createStore(gen(ctx->exp()), dest);
-  } else if (ctx->exp())
-    gen(ctx->exp());
+  } else if (auto *expr = ctx->exp()) {
+    gen(expr);
+  }
   return {};
+}
+
+void IRGenVisitor::genIf(SysYParser::StmtContext *ctx) {
+  auto *thenBlock = currentFunc_->createBasicBlock();
+  auto *end = currentFunc_->createBasicBlock();
+  auto *elseBlock = ctx->ELSE() ? currentFunc_->createBasicBlock() : end;
+  genCond(ctx->cond(), thenBlock, elseBlock);
+
+  builder_.setInsertPoint(thenBlock);
+  visitStmt(ctx->stmt(0));
+  branchIfOpen(end);
+  if (ctx->ELSE()) {
+    builder_.setInsertPoint(elseBlock);
+    visitStmt(ctx->stmt(1));
+    branchIfOpen(end);
+  }
+  builder_.setInsertPoint(end);
+}
+
+void IRGenVisitor::genWhile(SysYParser::StmtContext *ctx) {
+  auto *test = currentFunc_->createBasicBlock();
+  auto *body = currentFunc_->createBasicBlock();
+  auto *end = currentFunc_->createBasicBlock();
+  builder_.createBr(test);
+  builder_.setInsertPoint(test);
+  genCond(ctx->cond(), body, end);
+
+  builder_.setInsertPoint(body);
+  loops_.push_back({test, end});
+  visitStmt(ctx->stmt(0));
+  loops_.pop_back();
+  branchIfOpen(test);
+  builder_.setInsertPoint(end);
+}
+
+void IRGenVisitor::genReturn(SysYParser::ExpContext *expr) {
+  auto *result = currentFunc_->getFunctionType()->getReturnType();
+  auto *value = expr ? gen(expr) : nullptr;
+  if ((value && value->getType() != result) || (!value && !result->isVoid()))
+    throw std::invalid_argument("return type does not match function");
+  if (value)
+    builder_.createRet(value);
+  else
+    builder_.createRetVoid();
 }
 
 void IRGenVisitor::genCond(SysYParser::CondContext *ctx, BasicBlock *yes,
                            BasicBlock *no) {
+  // A false term skips the rest of its && group. A true group skips the
+  // remaining || groups, including any calls with side effects.
   auto groups = ctx->lOrExp()->lAndExp();
   for (size_t i = 0; i < groups.size(); ++i) {
     auto *onFalse =
@@ -323,6 +364,8 @@ Value *IRGenVisitor::address(SysYParser::LValContext *ctx,
   if (subscripts.empty())
     return base;
   std::vector<Value *> indices;
+  // A parameter already points at a row. For array storage the first GEP
+  // index selects the array itself before indexing into that row.
   if (!symbol.isParamArray)
     indices.push_back(ctx_.getInt32(0));
   for (auto *subscript : subscripts)
@@ -331,10 +374,10 @@ Value *IRGenVisitor::address(SysYParser::LValContext *ctx,
 }
 
 Value *IRGenVisitor::read(SysYParser::LValContext *ctx) {
-  auto &symbol = symbols_.lookupVar(ctx->IDENT()->getText());
-  Value *ptr = address(ctx, symbol);
-  size_t count = ctx->exp().size();
-  if (symbol.isParamArray && !count)
+  const auto &symbol = symbols_.lookupVar(ctx->IDENT()->getText());
+  auto *ptr = address(ctx, symbol);
+  const size_t count = ctx->exp().size();
+  if (symbol.isParamArray && count == 0)
     return ptr; // Already decayed by caller.
   if (count == symbol.dims.size())
     return builder_.createLoad(ptr);
@@ -344,10 +387,10 @@ Value *IRGenVisitor::read(SysYParser::LValContext *ctx) {
 
 Value *IRGenVisitor::gen(SysYParser::UnaryExpContext *ctx) {
   if (auto *primary = ctx->primaryExp()) {
-    if (primary->exp())
-      return gen(primary->exp());
-    if (primary->lVal())
-      return read(primary->lVal());
+    if (auto *nested = primary->exp())
+      return gen(nested);
+    if (auto *lval = primary->lVal())
+      return read(lval);
     return ctx_.getInt32(ConstEvaluator::literal(primary->number()));
   }
   if (auto *op = ctx->unaryOp()) {
@@ -359,11 +402,12 @@ Value *IRGenVisitor::gen(SysYParser::UnaryExpContext *ctx) {
       return asInt(builder_.createICmp(ICmpPred::EQ, operand, zero));
     return operand;
   }
-  auto &callee = symbols_.lookupFunc(ctx->IDENT()->getText());
+  const auto &callee = symbols_.lookupFunc(ctx->IDENT()->getText());
   std::vector<Value *> args;
-  if (auto *params = ctx->funcRParams())
+  if (auto *params = ctx->funcRParams()) {
     for (auto *arg : params->exp())
       args.push_back(gen(arg));
+  }
   return builder_.createCall(callee.func, args);
 }
 
@@ -372,6 +416,7 @@ Value *IRGenVisitor::asInt(Value *value) {
 }
 
 namespace {
+
 const std::unordered_map<std::string, OpCode> arithmetic = {
     {"+", OpCode::Add},
     {"-", OpCode::Sub},
@@ -381,6 +426,7 @@ const std::unordered_map<std::string, OpCode> arithmetic = {
 const std::unordered_map<std::string, ICmpPred> comparisons = {
     {"<", ICmpPred::SLT},  {"<=", ICmpPred::SLE}, {">", ICmpPred::SGT},
     {">=", ICmpPred::SGE}, {"==", ICmpPred::EQ},  {"!=", ICmpPred::NE}};
+
 } // namespace
 
 template <class Term>
@@ -390,9 +436,8 @@ Value *IRGenVisitor::genChain(antlr4::ParserRuleContext *ctx,
   for (size_t i = 1; i < terms.size(); ++i) {
     lhs = asInt(lhs);
     auto *rhs = asInt(gen(terms[i]));
-    auto op = ctx->children[2 * i - 1]->getText();
-    auto it = arithmetic.find(op);
-    if (it != arithmetic.end())
+    const auto op = ctx->children[2 * i - 1]->getText();
+    if (auto it = arithmetic.find(op); it != arithmetic.end())
       lhs = builder_.createBinary(it->second, lhs, rhs);
     else
       lhs = builder_.createICmp(comparisons.at(op), lhs, rhs);
@@ -403,13 +448,17 @@ Value *IRGenVisitor::genChain(antlr4::ParserRuleContext *ctx,
 Value *IRGenVisitor::gen(SysYParser::MulExpContext *ctx) {
   return genChain(ctx, ctx->unaryExp());
 }
+
 Value *IRGenVisitor::gen(SysYParser::AddExpContext *ctx) {
   return genChain(ctx, ctx->mulExp());
 }
+
 Value *IRGenVisitor::gen(SysYParser::RelExpContext *ctx) {
   return genChain(ctx, ctx->addExp());
 }
+
 Value *IRGenVisitor::gen(SysYParser::EqExpContext *ctx) {
   return genChain(ctx, ctx->relExp());
 }
+
 } // namespace sysy::frontend

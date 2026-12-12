@@ -2,11 +2,16 @@
 
 #include "Function.h"
 
+#include <unordered_map>
+
 namespace sysy::ir {
 
+// Own the IR and its context. Lookups use source names, while the LLVM 14
+// printer and backend see only short symbols and the public ABI names.
 class Module {
 public:
   ~Module();
+
   IRContext &getContext() { return context_; }
   const std::vector<std::unique_ptr<GlobalVariable>> &getGlobals() const {
     return globals_;
@@ -14,10 +19,11 @@ public:
   const std::vector<std::unique_ptr<Function>> &getFunctions() const {
     return functions_;
   }
+
   ConstantZero *getZero(Type *type);
   ConstantArray *createConstantArray(ArrayType *type,
                                      const std::vector<Constant *> &elements);
-  // Names at this boundary are SysY source names. The IR owns symbol mangling.
+
   GlobalVariable *addGlobalVariable(const std::string &name, Type *valueType,
                                     bool isConst = false,
                                     Constant *initializer = nullptr);

@@ -1,9 +1,19 @@
 #include "Value.h"
+
 #include <cassert>
 #include <sstream>
 #include <stdexcept>
+#include <utility>
 
 namespace sysy::ir {
+namespace {
+
+bool requiresConstantOperand(const User &user) {
+  return dynamic_cast<const Constant *>(&user) ||
+         dynamic_cast<const GlobalVariable *>(&user);
+}
+
+} // namespace
 
 Value::Value(Type *type, std::string name)
     : type_(type), name_(std::move(name)) {
@@ -19,8 +29,8 @@ std::string Value::getOperandName() const {
   return "%" + getName();
 }
 
-std::ostream &operator<<(std::ostream &os, const Value &v) {
-  return os << *v.getType() << " " << v.getOperandName();
+std::ostream &operator<<(std::ostream &os, const Value &value) {
+  return os << *value.getType() << " " << value.getOperandName();
 }
 
 void Value::addUse(User *user) {
@@ -33,22 +43,27 @@ void Value::removeUse(User *user) {
   users_.erase(it);
 }
 
-void Value::replaceAllUsesWith(Value *newVal) {
-  if (!newVal || newVal->getType() != getType())
+void Value::replaceAllUsesWith(Value *replacement) {
+  if (!replacement || replacement->getType() != getType())
     throw std::invalid_argument("replacement type mismatch");
-  if (newVal == this)
+  if (replacement == this)
     return;
-  if (dynamic_cast<Constant *>(this) && !dynamic_cast<Constant *>(newVal)) {
-    for (auto *user : users_)
-      if (dynamic_cast<Constant *>(user) ||
-          dynamic_cast<GlobalVariable *>(user))
+  // Check all initializers before changing even the first use.
+  if (dynamic_cast<Constant *>(this) &&
+      !dynamic_cast<Constant *>(replacement)) {
+    for (const auto *user : users_) {
+      if (requiresConstantOperand(*user))
         throw std::invalid_argument("initializer requires a constant");
+    }
   }
+
+  // setOperand removes entries from users_, including duplicate occurrences.
   while (!users_.empty()) {
     auto *user = *users_.begin();
-    for (size_t i = 0; i < user->getNumOperands(); ++i)
+    for (size_t i = 0; i < user->getNumOperands(); ++i) {
       if (user->getOperand(i) == this)
-        user->setOperand(i, newVal);
+        user->setOperand(i, replacement);
+    }
   }
 }
 
@@ -56,27 +71,25 @@ User::~User() {
   dropAllReferences();
 }
 
-void User::setOperand(size_t i, Value *v) {
-  auto &old = operands_.at(i);
-  if (!v || v->getType() != old->getType())
+void User::setOperand(size_t index, Value *value) {
+  auto &old = operands_.at(index);
+  if (!value || value->getType() != old->getType())
     throw std::invalid_argument("operand type mismatch");
-  if ((dynamic_cast<Constant *>(this) ||
-       dynamic_cast<GlobalVariable *>(this)) &&
-      !dynamic_cast<Constant *>(v))
+  if (requiresConstantOperand(*this) && !dynamic_cast<Constant *>(value))
     throw std::invalid_argument("initializer requires a constant");
-  if (v != old) {
-    v->addUse(this);
+  if (value != old) {
+    value->addUse(this);
     old->removeUse(this);
-    old = v;
+    old = value;
   }
 }
 
-void User::addOperand(Value *v) {
-  if (!v)
+void User::addOperand(Value *value) {
+  if (!value)
     throw std::invalid_argument("null operand");
-  operands_.push_back(v);
+  operands_.push_back(value);
   try {
-    v->addUse(this);
+    value->addUse(this);
   } catch (...) {
     operands_.pop_back();
     throw;
@@ -89,8 +102,8 @@ void User::eraseOperand(size_t i) {
 }
 
 void User::dropAllReferences() {
-  for (auto *v : operands_)
-    v->removeUse(this);
+  for (auto *operand : operands_)
+    operand->removeUse(this);
   operands_.clear();
 }
 
@@ -122,17 +135,18 @@ ConstantArray::ConstantArray(ArrayType *type,
     : Constant(type) {
   if (elements.size() != type->getNumElements())
     throw std::invalid_argument("array initializer length mismatch");
-  for (auto *e : elements) {
-    if (!e || e->getType() != type->getElementType())
+  for (auto *element : elements) {
+    if (!element || element->getType() != type->getElementType())
       throw std::invalid_argument("array initializer element mismatch");
-    addOperand(e);
+    addOperand(element);
   }
 }
 
 bool ConstantArray::isZero() const {
-  for (size_t i = 0; i < getNumElements(); ++i)
+  for (size_t i = 0; i < getNumElements(); ++i) {
     if (!getElement(i)->isZero())
       return false;
+  }
   return true;
 }
 
@@ -152,6 +166,7 @@ Argument::Argument(Type *type, Function *parent, size_t argNo)
     : Value(type, "arg" + std::to_string(argNo)),
       parent_(parent),
       argNo_(argNo) {}
+
 GlobalVariable::GlobalVariable(IRContext &ctx, std::string name,
                                Type *valueType, bool isConst,
                                Constant *initializer)

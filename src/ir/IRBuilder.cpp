@@ -1,4 +1,5 @@
 #include "IRBuilder.h"
+
 #include <stdexcept>
 
 namespace sysy::ir {
@@ -13,15 +14,17 @@ std::string IRBuilder::nextName() const {
   return block().getParent()->nextValueName();
 }
 
-AllocaInst *IRBuilder::createEntryAlloca(Function *fn, Type *ty) {
-  if (!fn || !fn->getEntryBlock())
+AllocaInst *IRBuilder::createEntryAlloca(Function *function, Type *type) {
+  if (!function || !function->getEntryBlock())
     throw std::logic_error("alloca requires an entry block");
-  return static_cast<AllocaInst *>(fn->getEntryBlock()->insertFront(
-      std::make_unique<AllocaInst>(ctx_, ty, fn->nextValueName())));
+  auto alloc =
+      std::make_unique<AllocaInst>(ctx_, type, function->nextValueName());
+  return static_cast<AllocaInst *>(
+      function->getEntryBlock()->insertFront(std::move(alloc)));
 }
 
-AllocaInst *IRBuilder::createAlloca(Type *ty) {
-  return createEntryAlloca(block().getParent(), ty);
+AllocaInst *IRBuilder::createAlloca(Type *type) {
+  return createEntryAlloca(block().getParent(), type);
 }
 
 LoadInst *IRBuilder::createLoad(Value *ptr) {
@@ -53,18 +56,17 @@ BranchInst *IRBuilder::createBr(BasicBlock *target) {
   return append<BranchInst>(ctx_, target);
 }
 
-BranchInst *IRBuilder::createCondBr(Value *cond, BasicBlock *yes,
-                                    BasicBlock *no) {
-  return append<BranchInst>(ctx_, cond, yes, no);
+BranchInst *IRBuilder::createCondBr(Value *cond, BasicBlock *trueTarget,
+                                    BasicBlock *falseTarget) {
+  return append<BranchInst>(ctx_, cond, trueTarget, falseTarget);
 }
 
 CallInst *IRBuilder::createCall(Function *callee,
                                 const std::vector<Value *> &args) {
   if (!callee)
     throw std::invalid_argument("missing callee");
-  return append<CallInst>(
-      callee, args,
-      callee->getFunctionType()->getReturnType()->isVoid() ? "" : nextName());
+  const auto *result = callee->getFunctionType()->getReturnType();
+  return append<CallInst>(callee, args, result->isVoid() ? "" : nextName());
 }
 
 ReturnInst *IRBuilder::createRet(Value *value) {

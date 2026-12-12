@@ -2,9 +2,13 @@
 
 #include "Value.h"
 
+#include <optional>
+#include <utility>
+
 namespace sysy::ir {
 
 class BasicBlock;
+
 enum class OpCode {
   Alloca,
   Load,
@@ -24,6 +28,8 @@ enum class OpCode {
 };
 
 enum class ICmpPred { EQ, NE, SLT, SLE, SGT, SGE };
+
+// An instruction becomes part of the CFG when a block takes ownership.
 class Instruction : public User {
 public:
   OpCode getOpCode() const { return op_; }
@@ -94,6 +100,7 @@ public:
   void print(std::ostream &os) const override;
 };
 
+// Store CFG targets separately from the condition's def-use link.
 class BranchInst final : public Instruction {
 public:
   BranchInst(IRContext &ctx, BasicBlock *target);
@@ -113,7 +120,7 @@ class CallInst final : public Instruction {
 public:
   CallInst(Function *callee, const std::vector<Value *> &args,
            std::string name);
-  // Arguments occupy the first operands; the callee is the final use.
+  // Arguments come first. The callee is the final operand.
   size_t getNumArgs() const { return getNumOperands() - 1; }
   Function *getCallee() const;
   void print(std::ostream &os) const override;
@@ -125,12 +132,14 @@ public:
   void print(std::ostream &os) const override;
 };
 
+// Blocks and operands are parallel lists with one entry per incoming edge.
 class PhiInst final : public Instruction {
 public:
   PhiInst(Type *type, std::string name);
   void addIncoming(Value *value, BasicBlock *block);
   void removeIncoming(size_t index);
   void removeIncomingBlock(BasicBlock *block);
+  std::optional<size_t> findIncomingIndex(const BasicBlock *block) const;
   size_t getNumIncoming() const { return blocks_.size(); }
   Value *getIncomingValue(size_t i) const { return getOperand(i); }
   BasicBlock *getIncomingBlock(size_t i) const { return blocks_.at(i); }

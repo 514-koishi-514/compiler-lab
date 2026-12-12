@@ -1,24 +1,36 @@
 #include "ConstEvaluator.h"
+#include "SymbolTable.h"
+#include "ir/Type.h"
+
+#include <cstddef>
 #include <stdexcept>
+#include <string>
 
 namespace sysy::frontend {
 namespace {
+
 int32_t requireConstant(std::optional<int32_t> value) {
   if (!value)
     throw std::invalid_argument("expected a constant integer expression");
   return *value;
 }
+
 } // namespace
 
 int32_t ConstEvaluator::literal(SysYParser::NumberContext *number) {
-  return static_cast<int32_t>(std::stoull(number->getText(), nullptr, 0));
+  // Parse the magnitude before unary minus, including 2147483648 in INT_MIN.
+  const auto magnitude = std::stoull(number->getText(), nullptr, 0);
+  return ir::signedI32(static_cast<uint32_t>(magnitude));
 }
+
 int32_t ConstEvaluator::evaluate(SysYParser::ConstExpContext *expr) const {
   return requireConstant(eval(expr->addExp()));
 }
+
 int32_t ConstEvaluator::evaluate(SysYParser::ExpContext *expr) const {
   return requireConstant(tryEvaluate(expr));
 }
+
 std::optional<int32_t>
 ConstEvaluator::tryEvaluate(SysYParser::ExpContext *expr) const {
   return eval(expr->addExp());
@@ -32,9 +44,10 @@ ConstEvaluator::eval(SysYParser::AddExpContext *expr) const {
     auto rhs = eval(terms[i]);
     if (!rhs)
       return {};
-    int64_t lhs = *value;
-    value = static_cast<int32_t>(
-        expr->children[2 * i - 1]->getText() == "+" ? lhs + *rhs : lhs - *rhs);
+    const uint32_t left = *value;
+    const uint32_t right = *rhs;
+    const auto op = expr->children[2 * i - 1]->getText();
+    value = ir::signedI32(op == "+" ? left + right : left - right);
   }
   return value;
 }
@@ -47,14 +60,19 @@ ConstEvaluator::eval(SysYParser::MulExpContext *expr) const {
     auto rhs = eval(terms[i]);
     if (!rhs)
       return {};
-    int64_t lhs = *value;
-    auto op = expr->children[2 * i - 1]->getText();
-    if (op == "*")
-      value = static_cast<int32_t>(lhs * *rhs);
-    else if (!*rhs)
+    // Widen first so INT_MIN / -1 and all i32 products fit before wrapping.
+    const int64_t lhs = *value;
+    const auto op = expr->children[2 * i - 1]->getText();
+    if (op != "*" && *rhs == 0)
       return {};
+    int64_t result;
+    if (op == "*")
+      result = lhs * *rhs;
+    else if (op == "/")
+      result = lhs / *rhs;
     else
-      value = static_cast<int32_t>(op == "/" ? lhs / *rhs : lhs % *rhs);
+      result = lhs % *rhs;
+    value = ir::signedI32(static_cast<uint32_t>(result));
   }
   return value;
 }
@@ -68,18 +86,22 @@ ConstEvaluator::eval(SysYParser::UnaryExpContext *expr) const {
     if (op->NOT())
       return !*operand;
     if (op->MINUS())
-      return static_cast<int32_t>(-int64_t(*operand));
+      return ir::signedI32(0u - static_cast<uint32_t>(*operand));
     return operand;
   }
   auto *primary = expr->primaryExp();
   if (!primary)
     return {}; // Function call.
-  if (primary->exp())
-    return tryEvaluate(primary->exp());
-  if (primary->number())
-    return literal(primary->number());
-  auto *lval = primary->lVal();
-  auto &symbol = symbols_.lookupVar(lval->IDENT()->getText());
+  if (auto *nested = primary->exp())
+    return tryEvaluate(nested);
+  if (auto *number = primary->number())
+    return literal(number);
+  return eval(primary->lVal());
+}
+
+std::optional<int32_t>
+ConstEvaluator::eval(SysYParser::LValContext *lval) const {
+  const auto &symbol = symbols_.lookupVar(lval->IDENT()->getText());
   auto indices = lval->exp();
   if (!symbol.isConst || symbol.dims.size() != indices.size())
     return {};
@@ -88,9 +110,7 @@ ConstEvaluator::eval(SysYParser::UnaryExpContext *expr) const {
   size_t offset = 0;
   for (size_t i = 0; i < indices.size(); ++i) {
     auto index = tryEvaluate(indices[i]);
-    if (!index)
-      return {};
-    if (*index < 0 || static_cast<size_t>(*index) >= symbol.dims[i])
+    if (!index || *index < 0 || static_cast<size_t>(*index) >= symbol.dims[i])
       return {};
     offset = offset * symbol.dims[i] + *index;
   }

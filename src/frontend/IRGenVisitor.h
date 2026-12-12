@@ -1,10 +1,23 @@
 #pragma once
 
-#include "InitValFlattener.h"
+#include "ConstEvaluator.h"
+#include "SymbolTable.h"
 #include "SysYParserBaseVisitor.h"
 #include "ir/IRBuilder.h"
 
+#include <any>
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+namespace sysy::ir {
+class Module;
+} // namespace sysy::ir
+
 namespace sysy::frontend {
+
+// Lower one SysY parse tree into a module. Declare functions before visiting
+// their bodies so forward and recursive calls resolve to the same IR objects.
 class IRGenVisitor final : public SysYParserBaseVisitor {
 public:
   explicit IRGenVisitor(ir::Module &module);
@@ -15,16 +28,29 @@ public:
   std::any visitStmt(SysYParser::StmtContext *ctx) override;
 
 private:
+  struct LoopTargets {
+    ir::BasicBlock *onContinue;
+    ir::BasicBlock *onBreak;
+  };
+
   void declareFunction(SysYParser::FuncDefContext *ctx);
-  VarSymbol variable(const std::vector<SysYParser::ConstExpContext *> &extents);
+  void bindParameters(SysYParser::FuncFParamsContext *params,
+                      const FuncSymbol &function);
+  VarSymbol
+  makeVariable(const std::vector<SysYParser::ConstExpContext *> &extents);
   void initializeLocal(const VarSymbol &symbol,
                        const std::vector<int32_t> &values,
                        const std::vector<SysYParser::ExpContext *> &dynamic);
   void zeroFill(ir::Value *base, size_t size);
-  void blockItems(SysYParser::BlockContext *ctx);
+
+  void genBlockItems(SysYParser::BlockContext *ctx);
+  void genIf(SysYParser::StmtContext *ctx);
+  void genWhile(SysYParser::StmtContext *ctx);
+  void genReturn(SysYParser::ExpContext *expr);
   void branchIfOpen(ir::BasicBlock *target);
   void genCond(SysYParser::CondContext *ctx, ir::BasicBlock *yes,
                ir::BasicBlock *no);
+
   ir::Value *address(SysYParser::LValContext *ctx, const VarSymbol &symbol);
   ir::Value *read(SysYParser::LValContext *ctx);
   ir::Value *gen(SysYParser::ExpContext *ctx) { return gen(ctx->addExp()); }
@@ -37,12 +63,14 @@ private:
   ir::Value *genChain(antlr4::ParserRuleContext *ctx,
                       const std::vector<Term *> &terms);
   ir::Value *asInt(ir::Value *value);
+
   ir::Module &module_;
   ir::IRContext &ctx_;
   ir::IRBuilder builder_;
   SymbolTable symbols_;
   ConstEvaluator constants_{symbols_};
   ir::Function *currentFunc_ = nullptr;
-  std::vector<std::pair<ir::BasicBlock *, ir::BasicBlock *>> loops_;
+  std::vector<LoopTargets> loops_;
 };
+
 } // namespace sysy::frontend

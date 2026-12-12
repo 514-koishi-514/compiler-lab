@@ -1,8 +1,10 @@
 #include "Type.h"
 #include "Value.h"
+
 #include <limits>
 #include <sstream>
 #include <stdexcept>
+#include <utility>
 
 namespace sysy::ir {
 
@@ -60,10 +62,11 @@ ArrayType::ArrayType(Type *elementType, size_t numElements)
 }
 
 size_t ArrayType::sizeInBytes() const {
-  auto size = elementType_->sizeInBytes();
-  if (size && numElements_ > std::numeric_limits<size_t>::max() / size)
+  const size_t elementSize = elementType_->sizeInBytes();
+  if (elementSize &&
+      numElements_ > std::numeric_limits<size_t>::max() / elementSize)
     throw std::overflow_error("array size overflow");
-  return size * numElements_;
+  return elementSize * numElements_;
 }
 
 void ArrayType::print(std::ostream &os) const {
@@ -76,9 +79,10 @@ FunctionType::FunctionType(Type *returnType, std::vector<Type *> paramTypes)
       paramTypes_(std::move(paramTypes)) {
   if (!returnType || returnType->isFunction())
     throw std::invalid_argument("invalid return type");
-  for (auto *t : paramTypes_)
-    if (!t || t->isVoid() || t->isFunction())
+  for (const auto *param : paramTypes_) {
+    if (!param || param->isVoid() || param->isFunction())
       throw std::invalid_argument("invalid parameter type");
+  }
 }
 
 void FunctionType::print(std::ostream &os) const {
@@ -93,40 +97,45 @@ void FunctionType::print(std::ostream &os) const {
 
 IRContext::IRContext() = default;
 IRContext::~IRContext() = default;
-PointerType *IRContext::getPointerType(Type *t) {
-  auto &p = pointers_[t];
-  if (!p)
-    p = std::make_unique<PointerType>(t);
-  return p.get();
+
+PointerType *IRContext::getPointerType(Type *pointee) {
+  auto &type = pointers_[pointee];
+  if (!type)
+    type = std::make_unique<PointerType>(pointee);
+  return type.get();
 }
 
-ArrayType *IRContext::getArrayType(Type *t, size_t n) {
-  auto &p = arrays_[t][n];
-  if (!p)
-    p = std::make_unique<ArrayType>(t, n);
-  return p.get();
+ArrayType *IRContext::getArrayType(Type *elementType, size_t numElements) {
+  auto &type = arrays_[elementType][numElements];
+  if (!type)
+    type = std::make_unique<ArrayType>(elementType, numElements);
+  return type.get();
 }
 
-FunctionType *IRContext::getFunctionType(Type *t, std::vector<Type *> params) {
-  for (auto &f : functions_)
-    if (f->getReturnType() == t && f->getParamTypes() == params)
-      return f.get();
-  functions_.push_back(std::make_unique<FunctionType>(t, std::move(params)));
+FunctionType *IRContext::getFunctionType(Type *returnType,
+                                         std::vector<Type *> paramTypes) {
+  for (const auto &type : functions_) {
+    if (type->getReturnType() == returnType &&
+        type->getParamTypes() == paramTypes)
+      return type.get();
+  }
+  functions_.push_back(
+      std::make_unique<FunctionType>(returnType, std::move(paramTypes)));
   return functions_.back().get();
 }
 
 ConstantInt *IRContext::getInt32(int32_t value) {
-  auto &c = ints_[value];
-  if (!c)
-    c = std::make_unique<ConstantInt>(&i32_, value);
-  return c.get();
+  auto &constant = ints_[value];
+  if (!constant)
+    constant = std::make_unique<ConstantInt>(&i32_, value);
+  return constant.get();
 }
 
 ConstantInt *IRContext::getInt1(bool value) {
-  auto &c = bools_[value];
-  if (!c)
-    c = std::make_unique<ConstantInt>(&i1_, value);
-  return c.get();
+  auto &constant = bools_[value];
+  if (!constant)
+    constant = std::make_unique<ConstantInt>(&i1_, value);
+  return constant.get();
 }
 
 } // namespace sysy::ir

@@ -1,51 +1,82 @@
-#include "SysYLexer.h"
-#include <fstream>
-#include <iostream>
-#include <stdexcept>
-#include <string>
-#include "backend/CodeGen.h"
-#include "backend/MasmEmitter.h"
-#include "backend/Peephole.h"
-#include "backend/RegAlloc.h"
+#include "backend/BackendPipeline.h"
 #include "frontend/IRGenVisitor.h"
+#include "ir/Module.h"
 #include "opt/PassManager.h"
 
-int main(int argc, char *argv[]) {
+#include "SysYLexer.h"
+#include "SysYParser.h"
+#include "antlr4-runtime.h"
+
+#include <fstream>
+#include <iostream>
+#include <optional>
+#include <stdexcept>
+#include <string>
+
+namespace {
+
+struct Options {
+  std::string inputPath;
+  std::string llvmPath;
+  std::string asmPath;
+};
+
+std::optional<Options> parseOptions(int argc, char *argv[]) {
   if (argc < 2 || argv[1][0] == '-') {
     std::cerr << "Usage: compiler <input.sy> [-emit-llvm <output.ll>] "
                  "[-S <output.asm>]\n";
-    return 1;
+    return std::nullopt;
   }
 
-  const std::string inputPath = argv[1];
-  std::string llvmPath;
-  std::string asmPath;
+  Options options;
+  options.inputPath = argv[1];
   for (int i = 2; i < argc; ++i) {
     const std::string option = argv[i];
     if (option != "-emit-llvm" && option != "-S") {
       std::cerr << "Unknown option: " << option << '\n';
-      return 1;
+      return std::nullopt;
     }
     if (i + 1 == argc || argv[i + 1][0] == '\0' || argv[i + 1][0] == '-') {
       std::cerr << "Missing output path for " << option << '\n';
-      return 1;
+      return std::nullopt;
     }
-    if (option == "-emit-llvm") {
-      llvmPath = argv[++i];
-    } else {
-      asmPath = argv[++i];
-    }
+    auto &path = option == "-emit-llvm" ? options.llvmPath : options.asmPath;
+    path = argv[++i];
   }
 
-  if (llvmPath.empty() && asmPath.empty()) {
+  if (options.llvmPath.empty() && options.asmPath.empty()) {
     std::cerr << "Specify an output with -emit-llvm or -S.\n";
-    return 1;
+    return std::nullopt;
   }
+  return options;
+}
+
+template <class Emit>
+void writeOutput(const std::string &path, Emit emit) {
+  if (path.empty())
+    return;
+  std::ofstream output;
+  auto openOutput = [&]() -> std::ostream & {
+    output.open(path);
+    return output;
+  };
+  emit(openOutput);
+  output.close();
+  if (!output)
+    throw std::runtime_error("cannot write output: " + path);
+}
+
+} // namespace
+
+int main(int argc, char *argv[]) {
+  const auto options = parseOptions(argc, argv);
+  if (!options)
+    return 1;
 
   try {
-    std::ifstream source(inputPath);
+    std::ifstream source(options->inputPath);
     if (!source)
-      throw std::runtime_error("cannot open input: " + inputPath);
+      throw std::runtime_error("cannot open input: " + options->inputPath);
     antlr4::ANTLRInputStream input(source);
     SysYLexer lexer(&input);
     antlr4::CommonTokenStream tokens(&lexer);
@@ -53,28 +84,15 @@ int main(int argc, char *argv[]) {
     auto *program = parser.compUnit();
     if (lexer.getNumberOfSyntaxErrors() || parser.getNumberOfSyntaxErrors())
       return 1;
+
     sysy::ir::Module module;
     sysy::frontend::IRGenVisitor visitor(module);
     visitor.visitCompUnit(program);
     sysy::opt::PassManager::createDefaultPipeline().run(module);
 
-    if (!llvmPath.empty()) {
-      std::ofstream output(llvmPath);
-      module.print(output);
-      output.close();
-      if (!output)
-        throw std::runtime_error("cannot write output: " + llvmPath);
-    }
-    if (!asmPath.empty()) {
-      auto machine = sysy::backend::CodeGen::lower(module);
-      sysy::backend::RegAlloc::run(machine);
-      sysy::backend::Peephole::run(machine);
-      std::ofstream output(asmPath);
-      sysy::backend::MasmEmitter::emit(machine, output);
-      output.close();
-      if (!output)
-        throw std::runtime_error("cannot write output: " + asmPath);
-    }
+    writeOutput(options->llvmPath, [&](auto open) { module.print(open()); });
+    writeOutput(options->asmPath,
+                [&](auto open) { sysy::backend::emitMasm(module, open); });
     return 0;
   } catch (const std::exception &error) {
     std::cerr << "compiler: " << error.what() << '\n';

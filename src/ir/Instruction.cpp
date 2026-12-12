@@ -1,13 +1,14 @@
 #include "Instruction.h"
 #include "BasicBlock.h"
 #include "Function.h"
+
 #include <algorithm>
 #include <ostream>
 #include <stdexcept>
 
 namespace sysy::ir {
-
 namespace {
+
 Type *pointee(Value *ptr) {
   if (!ptr || !ptr->getType()->isPointer())
     throw std::invalid_argument("expected pointer operand");
@@ -81,6 +82,7 @@ Type *callType(Function *callee) {
 }
 
 } // namespace
+
 void Instruction::eraseFromParent() {
   if (!parent_)
     throw std::logic_error("instruction has no parent");
@@ -187,10 +189,11 @@ BranchInst::BranchInst(IRContext &ctx, BasicBlock *target)
     throw std::invalid_argument("null branch target");
 }
 
-BranchInst::BranchInst(IRContext &ctx, Value *cond, BasicBlock *yes,
-                       BasicBlock *no)
-    : Instruction(OpCode::Br, ctx.getVoidType()), targets_{yes, no} {
-  if (!cond || !cond->getType()->isInt1() || !yes || !no)
+BranchInst::BranchInst(IRContext &ctx, Value *cond, BasicBlock *trueTarget,
+                       BasicBlock *falseTarget)
+    : Instruction(OpCode::Br, ctx.getVoidType()),
+      targets_{trueTarget, falseTarget} {
+  if (!cond || !cond->getType()->isInt1() || !trueTarget || !falseTarget)
     throw std::invalid_argument("invalid conditional branch");
   addOperand(cond);
 }
@@ -204,12 +207,8 @@ void BranchInst::takeSuccessor(size_t index) {
     auto *phi = dynamic_cast<PhiInst *>(inst.get());
     if (!phi)
       break;
-    for (size_t i = 0; i < phi->getNumIncoming(); ++i) {
-      if (phi->getIncomingBlock(i) == getParent()) {
-        phi->removeIncoming(i);
-        break;
-      }
-    }
+    if (auto incoming = phi->findIncomingIndex(getParent()))
+      phi->removeIncoming(*incoming);
   }
   auto *taken = targets_[index];
   targets_.assign(1, taken);
@@ -234,7 +233,7 @@ void BranchInst::print(std::ostream &os) const {
 CallInst::CallInst(Function *callee, const std::vector<Value *> &args,
                    std::string name)
     : Instruction(OpCode::Call, callType(callee), std::move(name)) {
-  auto &params = callee->getFunctionType()->getParamTypes();
+  const auto &params = callee->getFunctionType()->getParamTypes();
   if (params.size() != args.size())
     throw std::invalid_argument("call arity mismatch");
   for (size_t i = 0; i < args.size(); ++i) {
@@ -300,9 +299,18 @@ void PhiInst::removeIncoming(size_t index) {
 }
 
 void PhiInst::removeIncomingBlock(BasicBlock *block) {
-  for (size_t i = blocks_.size(); i > 0; --i)
+  for (size_t i = blocks_.size(); i > 0; --i) {
     if (blocks_[i - 1] == block)
       removeIncoming(i - 1);
+  }
+}
+
+std::optional<size_t>
+PhiInst::findIncomingIndex(const BasicBlock *block) const {
+  auto it = std::find(blocks_.begin(), blocks_.end(), block);
+  if (it == blocks_.end())
+    return std::nullopt;
+  return static_cast<size_t>(it - blocks_.begin());
 }
 
 void PhiInst::print(std::ostream &os) const {

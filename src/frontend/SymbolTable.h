@@ -1,9 +1,21 @@
 #pragma once
 
-#include "ir/Function.h"
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace sysy::ir {
+class Function;
+class Type;
+class Value;
+} // namespace sysy::ir
 
 namespace sysy::frontend {
 
+// The address names IR storage. Const objects also keep their row-major
+// contents for expressions used in later declarations.
 struct VarSymbol {
   ir::Value *addr = nullptr;
   ir::Type *valueType = nullptr;
@@ -17,9 +29,11 @@ struct VarSymbol {
 struct FuncSymbol {
   ir::Function *func;
   bool isVoid;
+  // An array parameter has an unsized first dimension, represented by zero.
   std::vector<std::vector<size_t>> paramDims;
 };
 
+// Function lookup stays independent of local variables with the same name.
 class SymbolTable {
 public:
   void enterScope();

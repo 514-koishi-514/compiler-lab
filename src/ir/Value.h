@@ -1,45 +1,53 @@
 #pragma once
 
 #include "Type.h"
+
 #include <unordered_set>
 
 namespace sysy::ir {
 
 class Function;
 class User;
+
+// A typed definition tracks each operand occurrence, including repeated uses
+// by the same instruction. Replacements must preserve the type.
 class Value {
 public:
   Value(Type *type, std::string name = "");
   virtual ~Value();
   Value(const Value &) = delete;
   Value &operator=(const Value &) = delete;
+
   Type *getType() const { return type_; }
   const std::string &getName() const { return name_; }
   virtual std::string getOperandName() const;
+
   void addUse(User *user);
   void removeUse(User *user);
-  void replaceAllUsesWith(Value *newVal);
+  void replaceAllUsesWith(Value *replacement);
   bool hasUses() const { return !users_.empty(); }
   const std::unordered_multiset<User *> &getUsers() const { return users_; }
 
 private:
   Type *type_;
   std::string name_;
-  // One entry per operand occurrence, including repeated uses by a user.
   std::unordered_multiset<User *> users_;
 };
 
 // Writes a typed operand, including its type exactly once.
 std::ostream &operator<<(std::ostream &os, const Value &value);
+
+// Operand links are non-owning. Mutate them here to keep both ends in sync.
 class User : public Value {
 public:
   using Value::Value;
   ~User() override;
+
   size_t getNumOperands() const { return operands_.size(); }
   Value *getOperand(size_t idx) const { return operands_.at(idx); }
   const std::vector<Value *> &getOperands() const { return operands_; }
-  void setOperand(size_t idx, Value *v);
-  void addOperand(Value *v);
+  void setOperand(size_t index, Value *value);
+  void addOperand(Value *value);
   void dropAllReferences();
 
 protected:
@@ -66,6 +74,7 @@ private:
   int32_t value_;
 };
 
+// Represent an entire zero-filled aggregate without materializing its elements.
 class ConstantZero final : public Constant {
 public:
   explicit ConstantZero(Type *type);
@@ -95,6 +104,7 @@ private:
   size_t argNo_;
 };
 
+// A global's value is its address. Its initializer has the pointee type.
 class GlobalVariable final : public User {
 public:
   GlobalVariable(IRContext &ctx, std::string name, Type *valueType,

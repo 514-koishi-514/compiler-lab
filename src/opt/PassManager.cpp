@@ -3,13 +3,19 @@
 #include "DeadCodeElimPass.h"
 #include "Mem2RegPass.h"
 
+#include <utility>
+
 namespace sysy::opt {
 namespace {
+
+// Pruning a folded branch can expose another constant through a phi.
 class SimplifyPass final : public Pass {
 public:
   std::string getName() const override { return "Simplify"; }
+
   bool run(ir::Module &module) override {
-    for (int round = 0; round < 8; ++round) {
+    constexpr int maxRounds = 8;
+    for (int round = 0; round < maxRounds; ++round) {
       bool changed = ConstFoldPass().run(module);
       changed |= DeadCodeElimPass().run(module);
       if (!changed)
@@ -18,6 +24,7 @@ public:
     return true;
   }
 };
+
 } // namespace
 
 void PassManager::addPass(std::unique_ptr<Pass> pass) {
@@ -38,4 +45,5 @@ PassManager PassManager::createDefaultPipeline() {
   pipeline.addPass(std::make_unique<SimplifyPass>());
   return pipeline;
 }
+
 } // namespace sysy::opt

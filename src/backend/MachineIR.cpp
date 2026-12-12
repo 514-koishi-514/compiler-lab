@@ -1,4 +1,5 @@
 #include "MachineIR.h"
+
 #include <limits>
 #include <stdexcept>
 #include <utility>
@@ -120,10 +121,12 @@ bool MInst::readsOperand(size_t i) const {
 
 std::vector<MReg> MInst::uses() const {
   std::vector<MReg> regs;
+  auto use = [&](PhysReg reg) { regs.push_back(MReg::phys(reg)); };
   for (size_t i = 0; i < operands.size(); ++i) {
     const auto &operand = operands[i];
+    // Even a write-only memory operand reads its address registers.
     if (operand.kind == OperandKind::StackSlot)
-      regs.push_back(MReg::phys(PhysReg::EBP));
+      use(PhysReg::EBP);
     if ((operand.isReg() && readsOperand(i)) ||
         operand.kind == OperandKind::Mem)
       regs.push_back(operand.reg);
@@ -132,20 +135,22 @@ std::vector<MReg> MInst::uses() const {
   }
   switch (op) {
   case MOpcode::Idiv:
-    regs.push_back(MReg::phys(PhysReg::EDX));
-    [[fallthrough]];
+    use(PhysReg::EDX);
+    use(PhysReg::EAX);
+    break;
   case MOpcode::Cdq:
   case MOpcode::Movzx:
-    regs.push_back(MReg::phys(PhysReg::EAX));
+    use(PhysReg::EAX);
     break;
   case MOpcode::Ret:
     if (returnsValue)
-      regs.push_back(MReg::phys(PhysReg::EAX));
-    [[fallthrough]];
+      use(PhysReg::EAX);
+    use(PhysReg::ESP);
+    break;
   case MOpcode::Call:
   case MOpcode::Push:
   case MOpcode::Pop:
-    regs.push_back(MReg::phys(PhysReg::ESP));
+    use(PhysReg::ESP);
     break;
   default:
     break;
@@ -155,27 +160,30 @@ std::vector<MReg> MInst::uses() const {
 
 std::vector<MReg> MInst::defs() const {
   std::vector<MReg> regs;
+  auto define = [&](PhysReg reg) { regs.push_back(MReg::phys(reg)); };
   if (!operands.empty() && writesOperand(0) && operands[0].isReg())
     regs.push_back(operands[0].reg);
   switch (op) {
   case MOpcode::Call:
-    // The complete call returns with ESP restored. The return value (if
-    // present) shares EAX with the normal cdecl caller-save clobbers.
-    regs.push_back(MReg::phys(PhysReg::ECX));
-    [[fallthrough]];
+    // cdecl restores ESP and clobbers all three even for void calls.
+    define(PhysReg::ECX);
+    define(PhysReg::EAX);
+    define(PhysReg::EDX);
+    break;
   case MOpcode::Idiv:
-    regs.push_back(MReg::phys(PhysReg::EAX));
-    [[fallthrough]];
+    define(PhysReg::EAX);
+    define(PhysReg::EDX);
+    break;
   case MOpcode::Cdq:
-    regs.push_back(MReg::phys(PhysReg::EDX));
+    define(PhysReg::EDX);
     break;
   case MOpcode::SetCC:
-    regs.push_back(MReg::phys(PhysReg::EAX));
+    define(PhysReg::EAX);
     break;
   case MOpcode::Push:
   case MOpcode::Pop:
   case MOpcode::Ret:
-    regs.push_back(MReg::phys(PhysReg::ESP));
+    define(PhysReg::ESP);
     break;
   default:
     break;
@@ -190,6 +198,7 @@ MOperand MFunction::newVReg() {
 }
 
 MOperand MFunction::allocateStack(size_t bytes) {
+  // Round the remaining capacity down before rounding the request up.
   const auto capacity = std::numeric_limits<int32_t>::max() - frameSize;
   if (!bytes || bytes > static_cast<size_t>(capacity & ~3))
     throw std::overflow_error("stack object exceeds x86 frame size");
