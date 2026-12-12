@@ -38,6 +38,8 @@ ConstEvaluator::tryEvaluate(SysYParser::ExpContext *expr) const {
 
 std::optional<int32_t>
 ConstEvaluator::eval(SysYParser::AddExpContext *expr) const {
+  if (expr->children.size() == 1)
+    return eval(expr->mulExp(0));
   auto terms = expr->mulExp();
   auto value = eval(terms.front());
   for (size_t i = 1; value && i < terms.size(); ++i) {
@@ -54,6 +56,8 @@ ConstEvaluator::eval(SysYParser::AddExpContext *expr) const {
 
 std::optional<int32_t>
 ConstEvaluator::eval(SysYParser::MulExpContext *expr) const {
+  if (expr->children.size() == 1)
+    return eval(expr->unaryExp(0));
   auto terms = expr->unaryExp();
   auto value = eval(terms.front());
   for (size_t i = 1; value && i < terms.size(); ++i) {
@@ -79,14 +83,20 @@ ConstEvaluator::eval(SysYParser::MulExpContext *expr) const {
 
 std::optional<int32_t>
 ConstEvaluator::eval(SysYParser::UnaryExpContext *expr) const {
-  if (auto *op = expr->unaryOp()) {
-    auto operand = eval(expr->unaryExp());
+  if (auto *inner = expr->unaryExp()) {
+    while (auto *next = inner->unaryExp())
+      inner = next;
+    auto operand = eval(inner);
     if (!operand)
       return {};
-    if (op->NOT())
-      return !*operand;
-    if (op->MINUS())
-      return ir::signedI32(0u - static_cast<uint32_t>(*operand));
+    while (inner != expr) {
+      inner = static_cast<SysYParser::UnaryExpContext *>(inner->parent);
+      auto *op = inner->unaryOp();
+      if (op->NOT())
+        operand = !*operand;
+      else if (op->MINUS())
+        operand = ir::signedI32(0u - static_cast<uint32_t>(*operand));
+    }
     return operand;
   }
   auto *primary = expr->primaryExp();

@@ -9,13 +9,28 @@ using namespace ir;
 
 namespace {
 
-void postorder(BasicBlock *block, std::unordered_set<BasicBlock *> &seen,
-               std::vector<BasicBlock *> &order) {
-  if (!seen.insert(block).second)
-    return;
-  for (auto *succ : block->getSuccessors())
-    postorder(succ, seen, order);
-  order.push_back(block);
+void postorder(BasicBlock *entry, std::vector<BasicBlock *> &order) {
+  struct Step {
+    BasicBlock *block;
+    bool exiting;
+  };
+  std::unordered_set<BasicBlock *> seen;
+  std::vector<Step> pending{{entry, false}};
+  while (!pending.empty()) {
+    auto [block, exiting] = pending.back();
+    pending.pop_back();
+    if (exiting) {
+      order.push_back(block);
+      continue;
+    }
+    // Mark on entry because an earlier subtree can reach a queued sibling.
+    if (!seen.insert(block).second)
+      continue;
+    pending.push_back({block, true});
+    const auto successors = block->getSuccessors();
+    for (auto it = successors.rbegin(); it != successors.rend(); ++it)
+      pending.push_back({*it, false});
+  }
 }
 
 // Reverse-postorder numbers decrease along immediate dominator links.
@@ -55,8 +70,7 @@ BlockIds immediateDominators(const std::vector<BlockIds> &preds) {
 } // namespace
 
 Dominators::Dominators(BasicBlock *entry) {
-  std::unordered_set<BasicBlock *> seen;
-  postorder(entry, seen, blocks);
+  postorder(entry, blocks);
   std::reverse(blocks.begin(), blocks.end());
   preds.resize(blocks.size());
   children.resize(blocks.size());

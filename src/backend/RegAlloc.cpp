@@ -39,17 +39,26 @@ void layoutBlocks(MFunction &function) {
   std::vector<size_t> index(blocks.size(), blocks.size());
   std::vector<MBasicBlock> ordered;
   ordered.reserve(blocks.size());
-  auto visit = [&](auto &self, size_t i) -> void {
-    if (index[i] != blocks.size())
-      return;
-    index[i] = 0;
-    auto &succ = blocks[i].successors;
-    for (auto it = succ.rbegin(); it != succ.rend(); ++it)
-      self(self, *it);
-    index[i] = ordered.size();
-    ordered.push_back(std::move(blocks[i]));
+  struct Step {
+    size_t block;
+    bool exiting;
   };
-  visit(visit, 0);
+  std::vector<Step> pending{{0, false}};
+  while (!pending.empty()) {
+    auto [i, exiting] = pending.back();
+    pending.pop_back();
+    if (exiting) {
+      index[i] = ordered.size();
+      ordered.push_back(std::move(blocks[i]));
+      continue;
+    }
+    if (index[i] != blocks.size())
+      continue;
+    index[i] = 0;
+    pending.push_back({i, true});
+    for (auto succ : blocks[i].successors)
+      pending.push_back({succ, false});
+  }
   std::reverse(ordered.begin(), ordered.end());
   for (auto &block : ordered)
     for (auto &succ : block.successors)

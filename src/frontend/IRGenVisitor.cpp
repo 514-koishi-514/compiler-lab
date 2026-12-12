@@ -116,7 +116,7 @@ void IRGenVisitor::bindParameters(SysYParser::FuncFParamsContext *params,
 std::any IRGenVisitor::visitFuncDef(SysYParser::FuncDefContext *ctx) {
   const auto &fn = symbols_.lookupFunc(ctx->IDENT()->getText());
   currentFunc_ = fn.func;
-  builder_.setInsertPoint(currentFunc_->createBasicBlock());
+  builder_.setInsertPoint(newBlock());
   symbols_.enterScope();
   if (auto *params = ctx->funcFParams())
     bindParameters(params, fn);
@@ -226,9 +226,9 @@ void IRGenVisitor::zeroFill(Value *base, size_t size) {
   if (size > static_cast<size_t>(std::numeric_limits<int32_t>::max()))
     throw std::invalid_argument("array too large for i32 index");
   auto *start = builder_.getInsertBlock();
-  auto *test = currentFunc_->createBasicBlock();
-  auto *body = currentFunc_->createBasicBlock();
-  auto *end = currentFunc_->createBasicBlock();
+  auto *test = newBlock();
+  auto *body = newBlock();
+  auto *end = newBlock();
   auto *zero = ctx_.getInt32(0);
   builder_.createBr(test);
 
@@ -246,12 +246,25 @@ void IRGenVisitor::zeroFill(Value *base, size_t size) {
   builder_.setInsertPoint(end);
 }
 
-void IRGenVisitor::genBlockItems(SysYParser::BlockContext *ctx) {
-  for (auto *item : ctx->blockItem()) {
-    if (builder_.getInsertBlock()->isTerminated())
-      break;
-    visit(item);
+SysYParser::StmtContext *IRGenVisitor::nextStmt(BlockItems &block) {
+  while (block.index < block.items.size() &&
+         !builder_.getInsertBlock()->isTerminated()) {
+    auto *item = block.items[block.index++];
+    if (auto *stmt = item->stmt())
+      return stmt;
+    visit(item->decl());
   }
+  return nullptr;
+}
+
+void IRGenVisitor::genBlockItems(SysYParser::BlockContext *ctx) {
+  BlockItems block(ctx);
+  while (auto *stmt = nextStmt(block))
+    emitStmt(stmt);
+}
+
+BasicBlock *IRGenVisitor::newBlock() {
+  return currentFunc_->createBasicBlock();
 }
 
 void IRGenVisitor::branchIfOpen(BasicBlock *target) {
@@ -260,75 +273,87 @@ void IRGenVisitor::branchIfOpen(BasicBlock *target) {
 }
 
 std::any IRGenVisitor::visitStmt(SysYParser::StmtContext *ctx) {
-  if (auto *block = ctx->block()) {
-    symbols_.enterScope();
-    genBlockItems(block);
-    symbols_.exitScope();
-  } else if (ctx->IF()) {
-    genIf(ctx);
-  } else if (ctx->WHILE()) {
-    genWhile(ctx);
-  } else if (ctx->BREAK() || ctx->CONTINUE()) {
-    if (loops_.empty())
-      throw std::invalid_argument("loop jump outside loop");
-    const auto &loop = loops_.back();
-    builder_.createBr(ctx->BREAK() ? loop.onBreak : loop.onContinue);
-  } else if (ctx->RETURN()) {
-    genReturn(ctx->exp());
-  } else if (auto *lval = ctx->lVal()) {
-    const auto &symbol = symbols_.lookupVar(lval->IDENT()->getText());
-    if (symbol.isConst || lval->exp().size() != symbol.dims.size())
-      throw std::invalid_argument("assignment requires a mutable scalar");
-    auto *dest = address(lval, symbol);
-    builder_.createStore(gen(ctx->exp()), dest);
-  } else if (auto *expr = ctx->exp()) {
-    gen(expr);
-  }
+  emitStmt(ctx);
   return {};
 }
 
-void IRGenVisitor::genIf(SysYParser::StmtContext *ctx) {
-  auto *thenBlock = currentFunc_->createBasicBlock();
-  auto *end = currentFunc_->createBasicBlock();
-  auto *elseBlock = ctx->ELSE() ? currentFunc_->createBasicBlock() : end;
-  genCond(ctx->cond(), thenBlock, elseBlock);
+void IRGenVisitor::emitStmt(SysYParser::StmtContext *ctx) {
+  // Save the work after each child on the heap. This also handles else-if
+  // chains iteratively, retaining the original join block for each arm.
+  while (ctx) {
+    if (auto *block = ctx->block()) {
+      symbols_.enterScope();
+      pending_.emplace_back(std::in_place_type<BlockItems>, block);
+    } else if (ctx->IF()) {
+      auto *thenBlock = newBlock();
+      auto *end = newBlock();
+      auto *elseStmt = ctx->stmt(1);
+      auto *elseBlock = elseStmt ? newBlock() : end;
+      genCond(ctx->cond(), thenBlock, elseBlock);
+      pending_.emplace_back(IfArm{end, elseBlock, elseStmt});
+      builder_.setInsertPoint(thenBlock);
+      ctx = ctx->stmt(0);
+      continue;
+    } else if (ctx->WHILE()) {
+      auto *test = newBlock();
+      auto *body = newBlock();
+      auto *end = newBlock();
+      builder_.createBr(test);
+      builder_.setInsertPoint(test);
+      genCond(ctx->cond(), body, end);
+      pending_.emplace_back(loop_);
+      loop_ = {test, end};
+      builder_.setInsertPoint(body);
+      ctx = ctx->stmt(0);
+      continue;
+    } else if (ctx->BREAK() || ctx->CONTINUE()) {
+      if (!loop_.onBreak)
+        throw std::invalid_argument("loop jump outside loop");
+      builder_.createBr(ctx->BREAK() ? loop_.onBreak : loop_.onContinue);
+    } else if (ctx->RETURN()) {
+      auto *result = currentFunc_->getFunctionType()->getReturnType();
+      auto *expr = ctx->exp();
+      auto *value = expr ? gen(expr) : nullptr;
+      if ((value && value->getType() != result) ||
+          (!value && !result->isVoid()))
+        throw std::invalid_argument("return type does not match function");
+      if (value)
+        builder_.createRet(value);
+      else
+        builder_.createRetVoid();
+    } else if (auto *lval = ctx->lVal()) {
+      auto *dest = assignmentAddress(lval);
+      builder_.createStore(gen(ctx->exp()), dest);
+    } else if (auto *expr = ctx->exp()) {
+      gen(expr);
+    }
 
-  builder_.setInsertPoint(thenBlock);
-  visitStmt(ctx->stmt(0));
-  branchIfOpen(end);
-  if (ctx->ELSE()) {
-    builder_.setInsertPoint(elseBlock);
-    visitStmt(ctx->stmt(1));
-    branchIfOpen(end);
+    ctx = resumeStmt();
   }
-  builder_.setInsertPoint(end);
 }
 
-void IRGenVisitor::genWhile(SysYParser::StmtContext *ctx) {
-  auto *test = currentFunc_->createBasicBlock();
-  auto *body = currentFunc_->createBasicBlock();
-  auto *end = currentFunc_->createBasicBlock();
-  builder_.createBr(test);
-  builder_.setInsertPoint(test);
-  genCond(ctx->cond(), body, end);
-
-  builder_.setInsertPoint(body);
-  loops_.push_back({test, end});
-  visitStmt(ctx->stmt(0));
-  loops_.pop_back();
-  branchIfOpen(test);
-  builder_.setInsertPoint(end);
-}
-
-void IRGenVisitor::genReturn(SysYParser::ExpContext *expr) {
-  auto *result = currentFunc_->getFunctionType()->getReturnType();
-  auto *value = expr ? gen(expr) : nullptr;
-  if ((value && value->getType() != result) || (!value && !result->isVoid()))
-    throw std::invalid_argument("return type does not match function");
-  if (value)
-    builder_.createRet(value);
-  else
-    builder_.createRetVoid();
+SysYParser::StmtContext *IRGenVisitor::resumeStmt() {
+  while (!pending_.empty()) {
+    auto &frame = pending_.back();
+    if (auto *block = std::get_if<BlockItems>(&frame)) {
+      if (auto *stmt = nextStmt(*block))
+        return stmt;
+      symbols_.exitScope();
+    } else if (auto *arm = std::get_if<IfArm>(&frame)) {
+      branchIfOpen(arm->end);
+      if (arm->elseStmt) {
+        builder_.setInsertPoint(arm->elseBlock);
+        return std::exchange(arm->elseStmt, nullptr);
+      }
+      builder_.setInsertPoint(arm->end);
+    } else {
+      branchIfOpen(loop_.onContinue);
+      builder_.setInsertPoint(loop_.onBreak);
+      loop_ = std::get<LoopTargets>(frame);
+    }
+    pending_.pop_back();
+  }
+  return nullptr;
 }
 
 void IRGenVisitor::genCond(SysYParser::CondContext *ctx, BasicBlock *yes,
@@ -337,12 +362,10 @@ void IRGenVisitor::genCond(SysYParser::CondContext *ctx, BasicBlock *yes,
   // remaining || groups, including any calls with side effects.
   auto groups = ctx->lOrExp()->lAndExp();
   for (size_t i = 0; i < groups.size(); ++i) {
-    auto *onFalse =
-        i + 1 == groups.size() ? no : currentFunc_->createBasicBlock();
+    auto *onFalse = i + 1 == groups.size() ? no : newBlock();
     auto terms = groups[i]->eqExp();
     for (size_t j = 0; j < terms.size(); ++j) {
-      auto *onTrue =
-          j + 1 == terms.size() ? yes : currentFunc_->createBasicBlock();
+      auto *onTrue = j + 1 == terms.size() ? yes : newBlock();
       auto *value = gen(terms[j]);
       if (!value->getType()->isInt1())
         value = builder_.createICmp(ICmpPred::NE, value, ctx_.getInt32(0));
@@ -353,6 +376,13 @@ void IRGenVisitor::genCond(SysYParser::CondContext *ctx, BasicBlock *yes,
     if (onFalse != no)
       builder_.setInsertPoint(onFalse);
   }
+}
+
+Value *IRGenVisitor::assignmentAddress(SysYParser::LValContext *lval) {
+  const auto &symbol = symbols_.lookupVar(lval->IDENT()->getText());
+  if (symbol.isConst || lval->exp().size() != symbol.dims.size())
+    throw std::invalid_argument("assignment requires a mutable scalar");
+  return address(lval, symbol);
 }
 
 Value *IRGenVisitor::address(SysYParser::LValContext *ctx,
@@ -393,13 +423,21 @@ Value *IRGenVisitor::gen(SysYParser::UnaryExpContext *ctx) {
       return read(lval);
     return ctx_.getInt32(ConstEvaluator::literal(primary->number()));
   }
-  if (auto *op = ctx->unaryOp()) {
-    auto *operand = gen(ctx->unaryExp());
+  if (auto *inner = ctx->unaryExp()) {
+    // Follow the unary chain once, then apply its operators inside out
+    // using the parse tree's parent links instead of recursive calls.
+    while (auto *next = inner->unaryExp())
+      inner = next;
+    auto *operand = gen(inner);
     auto *zero = ctx_.getInt32(0);
-    if (op->MINUS())
-      return builder_.createSub(zero, operand);
-    if (op->NOT())
-      return asInt(builder_.createICmp(ICmpPred::EQ, operand, zero));
+    while (inner != ctx) {
+      inner = static_cast<SysYParser::UnaryExpContext *>(inner->parent);
+      auto *op = inner->unaryOp();
+      if (op->MINUS())
+        operand = builder_.createSub(zero, operand);
+      else if (op->NOT())
+        operand = asInt(builder_.createICmp(ICmpPred::EQ, operand, zero));
+    }
     return operand;
   }
   const auto &callee = symbols_.lookupFunc(ctx->IDENT()->getText());
@@ -446,10 +484,14 @@ Value *IRGenVisitor::genChain(antlr4::ParserRuleContext *ctx,
 }
 
 Value *IRGenVisitor::gen(SysYParser::MulExpContext *ctx) {
+  if (ctx->children.size() == 1)
+    return gen(ctx->unaryExp(0));
   return genChain(ctx, ctx->unaryExp());
 }
 
 Value *IRGenVisitor::gen(SysYParser::AddExpContext *ctx) {
+  if (ctx->children.size() == 1)
+    return gen(ctx->mulExp(0));
   return genChain(ctx, ctx->mulExp());
 }
 

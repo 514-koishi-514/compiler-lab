@@ -8,6 +8,7 @@
 #include <any>
 #include <cstddef>
 #include <cstdint>
+#include <variant>
 #include <vector>
 
 namespace sysy::ir {
@@ -43,14 +44,27 @@ private:
                        const std::vector<SysYParser::ExpContext *> &dynamic);
   void zeroFill(ir::Value *base, size_t size);
 
+  struct BlockItems {
+    explicit BlockItems(SysYParser::BlockContext *ctx)
+        : items(ctx->blockItem()) {}
+    std::vector<SysYParser::BlockItemContext *> items;
+    size_t index = 0;
+  };
+  struct IfArm {
+    ir::BasicBlock *end;
+    ir::BasicBlock *elseBlock;
+    SysYParser::StmtContext *elseStmt;
+  };
+  SysYParser::StmtContext *nextStmt(BlockItems &block);
   void genBlockItems(SysYParser::BlockContext *ctx);
-  void genIf(SysYParser::StmtContext *ctx);
-  void genWhile(SysYParser::StmtContext *ctx);
-  void genReturn(SysYParser::ExpContext *expr);
+  void emitStmt(SysYParser::StmtContext *ctx);
+  SysYParser::StmtContext *resumeStmt();
+  ir::BasicBlock *newBlock();
   void branchIfOpen(ir::BasicBlock *target);
   void genCond(SysYParser::CondContext *ctx, ir::BasicBlock *yes,
                ir::BasicBlock *no);
 
+  ir::Value *assignmentAddress(SysYParser::LValContext *lval);
   ir::Value *address(SysYParser::LValContext *ctx, const VarSymbol &symbol);
   ir::Value *read(SysYParser::LValContext *ctx);
   ir::Value *gen(SysYParser::ExpContext *ctx) { return gen(ctx->addExp()); }
@@ -70,7 +84,8 @@ private:
   SymbolTable symbols_;
   ConstEvaluator constants_{symbols_};
   ir::Function *currentFunc_ = nullptr;
-  std::vector<LoopTargets> loops_;
+  LoopTargets loop_{};
+  std::vector<std::variant<BlockItems, IfArm, LoopTargets>> pending_;
 };
 
 } // namespace sysy::frontend

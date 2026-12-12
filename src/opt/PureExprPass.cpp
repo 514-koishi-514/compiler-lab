@@ -147,22 +147,46 @@ struct Expression {
 class CSE {
 public:
   explicit CSE(const Dominators &dom) : dom_(dom) {}
-  bool visit(size_t id, size_t version);
+  bool visit();
 
 private:
+  bool visitBlock(size_t id, size_t &version);
   using Expressions = std::map<Expression, Instruction *>;
   const Dominators &dom_;
   Expressions available_;
+  std::vector<Expressions::iterator> added_;
   size_t lastVersion_ = 0;
 };
 
-bool CSE::visit(size_t id, size_t version) {
+bool CSE::visit() {
+  struct Scope {
+    size_t version;
+    size_t start;
+  };
+  size_t version = 0;
+  bool changed = false;
+  auto enter = [&](size_t id) {
+    Scope incoming{version, added_.size()};
+    changed |= visitBlock(id, version);
+    return incoming;
+  };
+  auto exit = [&](Scope incoming) {
+    version = incoming.version;
+    while (added_.size() > incoming.start) {
+      available_.erase(added_.back());
+      added_.pop_back();
+    }
+  };
+  dom_.walkTree<Scope>(enter, exit);
+  return changed;
+}
+
+bool CSE::visitBlock(size_t id, size_t &version) {
   // Reuse loads only along a chain of single-predecessor blocks with no
   // possible clobber. Every join (including loop headers) starts anew.
   if (dom_.preds[id].size() > 1)
     version = ++lastVersion_;
 
-  std::vector<Expressions::iterator> added;
   std::unordered_set<Instruction *> redundant;
   for (const auto &inst : dom_.blocks[id]->getInstructions()) {
     auto op = inst->getOpCode();
@@ -173,7 +197,7 @@ bool CSE::visit(size_t id, size_t version) {
     auto [it, fresh] =
         available_.try_emplace(Expression(*inst, version), inst.get());
     if (fresh)
-      added.push_back(it);
+      added_.push_back(it);
     else {
       inst->replaceAllUsesWith(it->second);
       redundant.insert(inst.get());
@@ -181,13 +205,7 @@ bool CSE::visit(size_t id, size_t version) {
   }
   dom_.blocks[id]->eraseInsts(redundant);
 
-  bool changed = !redundant.empty();
-  for (auto child : dom_.children[id])
-    changed |= visit(child, version);
-  // Restore the incoming scope before visiting any sibling in the tree.
-  for (auto it : added)
-    available_.erase(it);
-  return changed;
+  return !redundant.empty();
 }
 
 } // namespace
@@ -202,7 +220,7 @@ bool PureExprPass::run(Module &module) {
     // definition farther. Neither transformation changes the CFG.
     for (size_t i = dom.blocks.size(); i-- > 1;)
       changed |= hoistLoop(dom, i, module.getContext());
-    changed |= CSE(dom).visit(0, 0);
+    changed |= CSE(dom).visit();
   }
   return changed;
 }

@@ -98,14 +98,24 @@ StaticArrays allocateStaticArrays(const ir::Module &module, MModule &result) {
 
 void flattenInitializer(const ir::Constant &value,
                         std::vector<int32_t> &words) {
-  if (const auto *integer = dynamic_cast<const ir::ConstantInt *>(&value)) {
-    words.push_back(integer->getValue());
-  } else if (const auto *array =
-                 dynamic_cast<const ir::ConstantArray *>(&value)) {
-    for (size_t i = 0; i < array->getNumElements(); ++i)
-      flattenInitializer(*array->getElement(i), words);
-  } else {
-    words.insert(words.end(), value.getType()->sizeInBytes() / 4, 0);
+  // Keep one cursor per array dimension, even for very wide initializers.
+  std::vector<std::pair<const ir::ConstantArray *, size_t>> stack;
+  auto append = [&](const ir::Constant *element) {
+    if (const auto *integer = dynamic_cast<const ir::ConstantInt *>(element))
+      words.push_back(integer->getValue());
+    else if (const auto *array =
+                 dynamic_cast<const ir::ConstantArray *>(element))
+      stack.emplace_back(array, 0);
+    else
+      words.insert(words.end(), element->getType()->sizeInBytes() / 4, 0);
+  };
+  append(&value);
+  while (!stack.empty()) {
+    auto &[array, next] = stack.back();
+    if (next == array->getNumElements())
+      stack.pop_back();
+    else
+      append(array->getElement(next++));
   }
 }
 

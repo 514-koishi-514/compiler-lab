@@ -65,7 +65,7 @@ public:
       propagateLiveness(slots_[i]);
       placePhis(i);
     }
-    rename(0);
+    rename();
     for (auto &slot : slots_)
       slot.alloca->eraseFromParent();
     return true;
@@ -135,9 +135,24 @@ private:
   }
 
   // A definition stays on its slot's stack for the entire dominated subtree.
-  void rename(size_t blockId) {
-    auto *block = dom_.blocks[blockId];
+  void rename() {
     std::vector<size_t> pushed;
+    auto enter = [&](size_t id) {
+      const size_t start = pushed.size();
+      renameBlock(id, pushed);
+      return start;
+    };
+    auto exit = [&](size_t start) {
+      while (pushed.size() > start) {
+        slots_[pushed.back()].values.pop_back();
+        pushed.pop_back();
+      }
+    };
+    dom_.walkTree<size_t>(enter, exit);
+  }
+
+  void renameBlock(size_t blockId, std::vector<size_t> &pushed) {
+    auto *block = dom_.blocks[blockId];
     auto define = [&](size_t slotId, Value *value) {
       slots_[slotId].values.push_back(value);
       pushed.push_back(slotId);
@@ -162,10 +177,6 @@ private:
       for (auto [phi, slotId] : merges_[dom_.index.at(succ)])
         phi->addIncoming(slots_[slotId].values.back(), block);
     }
-    for (auto child : dom_.children[blockId])
-      rename(child);
-    for (auto slotId : pushed)
-      slots_[slotId].values.pop_back();
   }
 
   using Merge = std::pair<PhiInst *, size_t>;

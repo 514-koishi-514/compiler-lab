@@ -81,6 +81,10 @@ int main(int argc, char *argv[]) {
     SysYLexer lexer(&input);
     antlr4::CommonTokenStream tokens(&lexer);
     SysYParser parser(&tokens);
+    // SLL binds 'else' to the nearest 'if' without recursively rebuilding
+    // the enclosing prediction context at every link in an else-if chain.
+    parser.getInterpreter<antlr4::atn::ParserATNSimulator>()->setPredictionMode(
+        antlr4::atn::PredictionMode::SLL);
     auto *program = parser.compUnit();
     if (lexer.getNumberOfSyntaxErrors() || parser.getNumberOfSyntaxErrors())
       return 1;
