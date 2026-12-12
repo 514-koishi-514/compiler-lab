@@ -76,12 +76,16 @@ bool MInst::writesOperand(size_t i) const {
   if (i != 0)
     return false;
   switch (op) {
+  case MOpcode::Imul:
+    // The one-operand form writes only the implicit EDX:EAX pair.
+    return operands.size() != 1;
   case MOpcode::Mov:
   case MOpcode::Lea:
   case MOpcode::Add:
   case MOpcode::Sub:
-  case MOpcode::Imul:
   case MOpcode::Neg:
+  case MOpcode::Cmov:
+  case MOpcode::And:
   case MOpcode::Xor:
   case MOpcode::Shl:
   case MOpcode::Shr:
@@ -99,10 +103,12 @@ bool MInst::readsOperand(size_t i) const {
   case MOpcode::Mov:
     return i == 1;
   case MOpcode::Imul:
-    return operands.size() == 2 || i != 0;
+    return operands.size() != 3 || i != 0;
   case MOpcode::Add:
   case MOpcode::Sub:
   case MOpcode::Neg:
+  case MOpcode::Cmov:
+  case MOpcode::And:
   case MOpcode::Xor:
   case MOpcode::Shl:
   case MOpcode::Shr:
@@ -134,6 +140,10 @@ std::vector<MReg> MInst::uses() const {
       regs.push_back(*operand.index);
   }
   switch (op) {
+  case MOpcode::Imul:
+    if (operands.size() == 1)
+      use(PhysReg::EAX);
+    break;
   case MOpcode::Idiv:
     use(PhysReg::EDX);
     use(PhysReg::EAX);
@@ -170,6 +180,10 @@ std::vector<MReg> MInst::defs() const {
     define(PhysReg::EAX);
     define(PhysReg::EDX);
     break;
+  case MOpcode::Imul:
+    if (operands.size() != 1)
+      break;
+    [[fallthrough]];
   case MOpcode::Idiv:
     define(PhysReg::EAX);
     define(PhysReg::EDX);

@@ -20,10 +20,9 @@ void checkHomes(const std::vector<Bounds> &bounds,
                 const std::vector<unsigned> &fixed) {
   MFunction f{"f"};
   f.vregCount = bounds.size();
-  LinearScan a(f);
+  IntervalAllocator a(f);
   for (size_t i = 0; i < bounds.size(); ++i) {
-    a.intervals_[i].extend(bounds[i].first);
-    a.intervals_[i].extend(bounds[i].second);
+    a.intervals_[i].addRange(2 * bounds[i].first, 2 * bounds[i].second + 1);
   }
   a.occupied_ = fixed;
   a.assignRegisters();
@@ -70,7 +69,7 @@ void intervals() {
     }
   }
   // Larger, deterministic samples include all six simultaneous homes,
-  // nested evictions, disjoint fixed positions and many reused spill slots.
+  // nested ranges, disjoint fixed positions and many reused spill slots.
   std::mt19937 rng(0x53595359);
   for (int i = 0; i < 20000; ++i) {
     std::vector<unsigned> fixed(4 + rng() % 37);
@@ -141,9 +140,10 @@ void liveness() {
             }
           } while (change);
           const auto blocks = computeLiveness(f);
-          LinearScan a(f);
+          IntervalAllocator a(f);
           a.buildIntervals();
           std::vector<unsigned> occupied(count, 0);
+          std::vector<bool> expected(2 * count), actual(2 * count);
           size_t first = SIZE_MAX, last = 0;
           for (int i = 0; i < 3; ++i) {
             const auto &b = blocks[i];
@@ -167,14 +167,59 @@ void liveness() {
               }
               if (busy & 2)
                 occupied[p] = 1;
+              expected[2 * p + 1] = (state | wMask) & 1;
               state = (state & ~wMask) | rMask;
+              expected[2 * p] = state & 1;
             }
           }
+          for (auto [begin, end] : a.intervals_[0].ranges) {
+            assert(begin <= end);
+            for (size_t pos = begin; pos <= end; ++pos) {
+              assert(!actual.at(pos));
+              actual[pos] = true;
+            }
+          }
+          assert(actual == expected);
           assert(a.occupied_ == occupied && a.intervals_[0].first == first &&
                  a.intervals_[0].last == last);
           ++cases;
         }
   std::cout << "Three-block CFG liveness assignments: " << cases << '\n';
+}
+
+void allocationPolicy() {
+  // Latches 3 and 4 share an inner header. The outer loop exits to 6.
+  MFunction f{"nested"};
+  for (auto succ : std::vector<std::vector<size_t>>{
+           {1}, {2, 6}, {3, 5}, {2, 4}, {2}, {1}, {}})
+    f.blocks.push_back({"b", {}, succ});
+  const std::vector<unsigned> weights{1, 10, 100, 100, 100, 10, 1};
+  assert(loopWeights(computeLiveness(f)) == weights);
+
+  // Only one free register. A loop-carried value and its increment can
+  // share it across the two copies. The cold parameter stays at EBP+8.
+  const auto arg = f.newVReg(), counter = f.newVReg(), inc = f.newVReg();
+  const auto home = MOperand::stack(8), one = MOperand::imm(1);
+  f.blocks[0].insts = {{Op::Mov, {arg, home}}, {Op::Mov, {counter, one}}};
+  f.blocks[3].insts = {{Op::Mov, {inc, counter}},
+                       {Op::Add, {inc, one}},
+                       {Op::Mov, {counter, inc}}};
+  f.blocks[6].insts = {{Op::Cmp, {arg, counter}}};
+  for (bool redefined : {false, true}) {
+    if (redefined)
+      f.blocks[0].insts.push_back({Op::Add, {arg, one}});
+    IntervalAllocator a(f);
+    a.buildIntervals();
+    for (auto &mask : a.occupied_)
+      mask |= 62;
+    a.assignRegisters();
+    const auto &v = a.intervals_;
+    assert(v[1].reg == R::EAX && v[2].reg == R::EAX);
+    assert(!v[0].reg && v[0].spillOffset == (redefined ? -4 : 8));
+    std::vector<MInst> out;
+    a.rewrite(f.blocks[0].insts[0], 0, out);
+    assert(out.empty() == !redefined);
+  }
 }
 
 using Word = uint32_t;
@@ -240,6 +285,11 @@ struct State {
     case Op::Movzx:
       write(o[0], readPhys(R::EAX) & 255);
       return;
+    case Op::Cmov: {
+      Word old = read(o[0]), source = read(o[1]);
+      write(o[0], flags & 1 ? source : old);
+      return;
+    }
     case Op::SetCC:
       // Only AL flows from SetCC to Movzx. Upper EAX bits are dead in
       // this instruction pair, so they require no allocator input.
@@ -262,6 +312,16 @@ struct State {
     case Op::Cdq:
       writePhys(R::EDX, 0u - (readPhys(R::EAX) >> 31));
       return;
+    case Op::Imul:
+      if (o.size() == 1) {
+        const auto x = readPhys(R::EAX), y = read(o[0]);
+        const uint64_t product = int64_t(int32_t(x)) * int32_t(y);
+        writePhys(R::EAX, Word(product));
+        writePhys(R::EDX, Word(product >> 32));
+        setFlags(x, y, i.op);
+        return;
+      }
+      break;
     case Op::Idiv: {
       const auto high = int32_t(readPhys(R::EDX));
       const auto n = int64_t(high) * 4294967296ll + readPhys(R::EAX);
@@ -306,6 +366,9 @@ struct State {
     case Op::Neg:
       t = 0u - x;
       break;
+    case Op::And:
+      t = x & y;
+      break;
     case Op::Xor:
       t = x ^ y;
       break;
@@ -348,7 +411,7 @@ void checkRewrite(const MInst &inst, const std::vector<unsigned> &homes,
   MFunction f{"f"};
   f.vregCount = homes.size();
   f.allocateStack(32);
-  LinearScan a(f);
+  IntervalAllocator a(f);
   State ref;
   ref.flags = seed;
   for (int i = 0; i < 8; ++i)
@@ -419,8 +482,8 @@ void rewrites() {
              ecx = MOperand::physical(R::ECX);
   const auto indexedGlobal = MOperand::globalMem("g", -20, b.reg, 8);
   std::vector<MInst> insts;
-  for (Op op :
-       {Op::Mov, Op::Add, Op::Sub, Op::Imul, Op::Cmp, Op::Test, Op::Xor}) {
+  for (Op op : {Op::Mov, Op::Add, Op::Sub, Op::Imul, Op::Cmp, Op::Test, Op::And,
+                Op::Xor}) {
     insts.push_back({op, {a, a}});
     insts.push_back({op, {a, b}});
     insts.push_back({op, {a, eax}});
@@ -440,6 +503,8 @@ void rewrites() {
     insts.push_back({Op::Mov, {m, eax}});
     insts.push_back({Op::Mov, {eax, m}});
     insts.push_back({Op::Push, {m}});
+    insts.push_back({Op::Imul, {m}});
+    insts.push_back({Op::Cmov, {a, m}});
     insts.push_back({Op::Imul, {a, m, MOperand::imm(77)}});
   }
   for (Op op : {Op::Shl, Op::Shr, Op::Sar})
@@ -448,6 +513,9 @@ void rewrites() {
   for (Op op : {Op::Neg, Op::Push, Op::Pop, Op::Movzx})
     insts.push_back({op, {a}});
   insts.push_back({Op::Mov, {a, addr}});
+  insts.push_back({Op::Cmov, {a, b}});
+  insts.push_back({Op::Cmov, {a, a}});
+  insts.push_back({Op::Imul, {a}});
   insts.push_back({Op::Imul, {a, b, imm}});
   insts.push_back({Op::Imul, {a, a, imm}});
   insts.push_back({Op::Cdq});
@@ -501,5 +569,6 @@ void rewrites() {
 int main() {
   intervals();
   liveness();
+  allocationPolicy();
   rewrites();
 }

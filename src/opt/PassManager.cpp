@@ -2,6 +2,7 @@
 #include "ConstFoldPass.h"
 #include "DeadCodeElimPass.h"
 #include "Mem2RegPass.h"
+#include "PureExprPass.h"
 
 #include <utility>
 
@@ -42,6 +43,8 @@ PassManager PassManager::createDefaultPipeline() {
   PassManager pipeline;
   pipeline.addPass(std::make_unique<DeadCodeElimPass>());
   pipeline.addPass(std::make_unique<Mem2RegPass>());
+  pipeline.addPass(std::make_unique<SimplifyPass>());
+  pipeline.addPass(std::make_unique<PureExprPass>());
   pipeline.addPass(std::make_unique<SimplifyPass>());
   return pipeline;
 }

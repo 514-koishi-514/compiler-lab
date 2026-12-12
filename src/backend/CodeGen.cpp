@@ -1,6 +1,7 @@
 #include "CodeGen.h"
 #include "ir/Module.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <stdexcept>
@@ -120,6 +121,79 @@ int powerOfTwoShift(int64_t value) {
   return shift;
 }
 
+constexpr uint32_t maxMagnitude = 1u << 31;
+
+uint32_t magnitude(int32_t x) {
+  return x < 0 ? 0u - x : x;
+}
+
+// Conservative |value| bound for modular arithmetic. A small search budget
+// limits work on shared expressions and cuts cycles at loop phis.
+uint32_t magnitudeBound(const ir::Value *value, unsigned &budget) {
+  if (!budget)
+    return maxMagnitude;
+  --budget;
+  if (auto *c = dynamic_cast<const ir::ConstantInt *>(value))
+    return magnitude(c->getValue());
+  auto *inst = dynamic_cast<const ir::Instruction *>(value);
+  if (!inst)
+    return maxMagnitude;
+
+  switch (inst->getOpCode()) {
+  case ir::OpCode::Phi: {
+    uint32_t bound = 0;
+    for (auto *input : inst->getOperands()) {
+      bound = std::max(bound, magnitudeBound(input, budget));
+      if (bound == maxMagnitude)
+        break;
+    }
+    return bound;
+  }
+  case ir::OpCode::SDiv:
+  case ir::OpCode::SRem: {
+    auto *c = dynamic_cast<ir::ConstantInt *>(inst->getOperand(1));
+    if (!c || c->isZero())
+      return maxMagnitude;
+    const auto d = magnitude(c->getValue());
+    return inst->getOpCode() == ir::OpCode::SRem ? d - 1 : maxMagnitude / d;
+  }
+  case ir::OpCode::Add:
+  case ir::OpCode::Sub: {
+    uint64_t sum = magnitudeBound(inst->getOperand(0), budget);
+    sum += magnitudeBound(inst->getOperand(1), budget);
+    return std::min<uint64_t>(maxMagnitude, sum);
+  }
+  default:
+    return maxMagnitude;
+  }
+}
+
+bool singleReductionSuffices(const ir::Value *dividend, uint32_t d) {
+  unsigned budget = 16;
+  const auto bound = magnitudeBound(dividend, budget);
+  return bound < maxMagnitude && bound < 2u * d;
+}
+
+struct SignedMagic {
+  int32_t multiplier;
+  int shift;
+};
+
+// For a positive non-power-of-two d, round P/d up to m. Choose P so that
+// 0 < m*d - P <= P/2^31. For 0 <= x < 2^31, the extra error in x*m/P is
+// less than 1/d, so floor gives x/d exactly. For negative x (including
+// INT_MIN) floor gives one less than the quotient truncated toward zero.
+// At shift ceil(log2(d)) - 1 the error is below d and the bound is at
+// least d, so the search stops by shift 30 with a 32-bit multiplier.
+SignedMagic signedMagic(uint32_t d) {
+  for (int shift = 0;; ++shift) {
+    const uint64_t power = uint64_t{1} << (32 + shift);
+    const uint64_t multiplier = power / d + 1;
+    if (multiplier * d - power <= (power >> 31))
+      return {ir::signedI32(static_cast<uint32_t>(multiplier)), shift};
+  }
+}
+
 // A branch can use flags directly if it is the adjacent compare's only user.
 const ir::ICmpInst *fusedComparison(const ir::BasicBlock &block) {
   const auto &insts = block.getInstructions();
@@ -134,15 +208,41 @@ const ir::ICmpInst *fusedComparison(const ir::BasicBlock &block) {
 }
 
 bool foldsIntoMemory(const ir::GetElementPtrInst &gep) {
-  if (gep.getUsers().size() != 1)
+  // Multiple accesses in the same block can share one addressing mode.
+  // Materialize escaping addresses and loop-invariant bases only once.
+  for (auto *use : gep.getUsers()) {
+    auto *user = dynamic_cast<const ir::Instruction *>(use);
+    if (!user || user->getParent() != gep.getParent())
+      return false;
+    if (user->getOpCode() != ir::OpCode::Load &&
+        !(user->getOpCode() == ir::OpCode::Store &&
+          user->getOperand(1) == &gep))
+      return false;
+  }
+  return true;
+}
+
+// A single-use index of the form i +/- c can contribute c directly to
+// the displacement. Both the arithmetic and the x86 address wrap at 32 bits.
+bool foldsIntoIndex(const ir::Instruction &inst) {
+  return (inst.getOpCode() == ir::OpCode::Add ||
+          inst.getOpCode() == ir::OpCode::Sub) &&
+         dynamic_cast<ir::ConstantInt *>(inst.getOperand(1)) &&
+         inst.getUsers().size() == 1 &&
+         dynamic_cast<ir::GetElementPtrInst *>(*inst.getUsers().begin());
+}
+
+// Consume the load in the immediately following instruction. Adjacency
+// ensures that no store or call can intervene.
+bool foldsIntoUser(const ir::Instruction &load, const ir::Instruction &next) {
+  if (load.getOpCode() != ir::OpCode::Load || load.getUsers().size() != 1 ||
+      *load.getUsers().begin() != &next)
     return false;
-  const auto *user =
-      dynamic_cast<const ir::Instruction *>(*gep.getUsers().begin());
-  if (!user || user->getParent() != gep.getParent())
-    return false;
-  return user->getOpCode() == ir::OpCode::Load ||
-         (user->getOpCode() == ir::OpCode::Store &&
-          user->getOperand(1) == &gep);
+  auto op = next.getOpCode();
+  return op == ir::OpCode::ICmp ||
+         ((op == ir::OpCode::Add || op == ir::OpCode::Sub ||
+           op == ir::OpCode::Mul) &&
+          next.getOperand(1) == &load);
 }
 
 Cond condition(ir::ICmpPred pred) {
@@ -239,8 +339,14 @@ public:
     for (const auto &block : function.getBlocks()) {
       current_ = blocks_.at(block.get());
       const auto *fused = fusedComparison(*block);
-      for (const auto &inst : block->getInstructions()) {
-        if (inst.get() != fused)
+      const auto &insts = block->getInstructions();
+      for (size_t i = 0; i < insts.size(); ++i) {
+        const auto *inst = insts[i].get();
+        if (inst == fused || foldsIntoIndex(*inst))
+          continue;
+        if (i + 1 < insts.size() && foldsIntoUser(*inst, *insts[i + 1]))
+          operands_.emplace(inst, memory(inst->getOperand(0)));
+        else
           lowerInstruction(*inst, fused);
       }
     }
@@ -301,39 +407,96 @@ private:
     emit(MOpcode::Lea, {value(&alloc), out_.allocateStack(bytes)});
   }
 
-  void lowerDivRem(const MOperand &dst, const MOperand &lhs,
-                   const MOperand &rhs, bool remainder) {
-    // IDIV consumes EDX:EAX and leaves the quotient in EAX, remainder in EDX.
-    const auto eax = MOperand::physical(PhysReg::EAX);
-    const auto ecx = MOperand::physical(PhysReg::ECX);
-    emit(MOpcode::Mov, {eax, lhs});
-    emit(MOpcode::Cdq);
-    emit(MOpcode::Mov, {ecx, rhs});
-    emit(MOpcode::Idiv, {ecx});
-    emit(MOpcode::Mov,
-         {dst, remainder ? MOperand::physical(PhysReg::EDX) : eax});
-  }
-
   void lowerDivRemByPowerOfTwo(const MOperand &dst, const MOperand &lhs,
                                int shift, bool remainder) {
-    // Adding 2^shift - 1 to a negative dividend makes SAR round toward zero.
-    const auto bias = out_.newVReg();
-    emit(MOpcode::Mov, {bias, lhs});
-    if (shift > 1)
-      emit(MOpcode::Sar, {bias, MOperand::imm(31)});
-    emit(MOpcode::Shr, {bias, MOperand::imm(32 - shift)});
-
-    const auto quotient = remainder ? out_.newVReg() : dst;
-    emit(MOpcode::Mov, {quotient, lhs});
-    emit(MOpcode::Add, {quotient, bias});
-    emit(MOpcode::Sar, {quotient, MOperand::imm(shift)});
+    // Adding d - 1 only for negative x makes the shift round toward zero.
+    // For a remainder, masking gives q*d without two dependent shifts.
+    const auto x = inRegister(lhs);
+    const uint32_t d = 1u << shift;
+    const auto biased = remainder ? out_.newVReg() : dst;
+    emit(MOpcode::Lea, {biased, MOperand::mem(x.reg, d - 1)});
+    emit(MOpcode::Test, {x, x});
+    emit(MOpcode::Cmov, {biased, x}, Cond::GE);
     if (remainder) {
-      const auto shifted = out_.newVReg();
-      emit(MOpcode::Mov, {shifted, quotient});
-      emit(MOpcode::Shl, {shifted, MOperand::imm(shift)});
-      emit(MOpcode::Mov, {dst, lhs});
-      emit(MOpcode::Sub, {dst, shifted});
+      emit(MOpcode::And, {biased, MOperand::imm(ir::signedI32(0u - d))});
+      emit(MOpcode::Mov, {dst, x});
+      emit(MOpcode::Sub, {dst, biased});
+    } else {
+      emit(MOpcode::Sar, {dst, MOperand::imm(shift)});
     }
+  }
+
+  void lowerMagicDivRem(const MOperand &dst, const MOperand &x, uint32_t d,
+                        bool remainder) {
+    const auto eax = MOperand::physical(PhysReg::EAX);
+    const auto edx = MOperand::physical(PhysReg::EDX);
+    const auto magic = signedMagic(d);
+    emit(MOpcode::Mov, {eax, MOperand::imm(magic.multiplier)});
+    emit(MOpcode::Imul, {x});
+    // IMUL interprets a multiplier with bit 31 set as m - 2^32.
+    if (magic.multiplier < 0)
+      emit(MOpcode::Add, {edx, x});
+    emit(MOpcode::Mov, {eax, x});
+    if (magic.shift)
+      emit(MOpcode::Sar, {edx, MOperand::imm(magic.shift)});
+    // q = floor(x*m/P) + (x < 0). For x - q*d, we can apply
+    // the sign correction to x in parallel with the multiply. Keep
+    // the shorter sequence when IMUL already needs a correction.
+    const bool correctDividend = remainder && magic.multiplier > 0;
+    if (correctDividend) {
+      emit(MOpcode::Sar, {eax, MOperand::imm(31)});
+      emit(MOpcode::And, {eax, MOperand::imm(d)});
+    } else {
+      emit(MOpcode::Shr, {eax, MOperand::imm(31)});
+      emit(MOpcode::Add, {edx, eax});
+    }
+    if (remainder) {
+      emit(MOpcode::Imul, {edx, edx, MOperand::imm(d)});
+      emit(MOpcode::Mov, {dst, x});
+      if (correctDividend)
+        emit(MOpcode::Sub, {dst, eax});
+      emit(MOpcode::Sub, {dst, edx});
+    } else {
+      emit(MOpcode::Mov, {dst, edx});
+    }
+  }
+
+  void lowerDivRem(const ir::BinaryInst &binary, const MOperand &dst,
+                   const MOperand &lhs, const MOperand &rhs) {
+    const bool remainder = binary.getOpCode() == ir::OpCode::SRem;
+    const auto eax = MOperand::physical(PhysReg::EAX);
+    const auto edx = MOperand::physical(PhysReg::EDX);
+    if (rhs.kind != OperandKind::Imm32 || !rhs.value) {
+      const auto divisor = inRegister(rhs);
+      emit(MOpcode::Mov, {eax, lhs});
+      emit(MOpcode::Cdq);
+      emit(MOpcode::Idiv, {divisor});
+      emit(MOpcode::Mov, {dst, remainder ? edx : eax});
+      return;
+    }
+
+    // Division by -d flips only the quotient. Unsigned magnitude also
+    // covers INT_MIN, which uses the power-of-two path with shift 31.
+    const uint32_t d = magnitude(rhs.value);
+    if (d == 1) {
+      emit(MOpcode::Mov, {dst, remainder ? MOperand::imm(0) : lhs});
+    } else if (int shift = powerOfTwoShift(d)) {
+      lowerDivRemByPowerOfTwo(dst, lhs, shift, remainder);
+    } else if (remainder && singleReductionSuffices(binary.getOperand(0), d)) {
+      // For |x| < 2*d the quotient can only be -1, 0 or 1. Reduce
+      // by one modulus in either direction, preserving the sign of x.
+      emit(MOpcode::Mov, {dst, lhs});
+      for (int32_t limit : {int32_t(d), -int32_t(d)}) {
+        auto reduced = out_.newVReg();
+        emit(MOpcode::Lea, {reduced, MOperand::mem(dst.reg, -limit)});
+        emit(MOpcode::Cmp, {dst, MOperand::imm(limit)});
+        emit(MOpcode::Cmov, {dst, reduced}, limit > 0 ? Cond::GE : Cond::LE);
+      }
+    } else {
+      lowerMagicDivRem(dst, inRegister(lhs), d, remainder);
+    }
+    if (rhs.value < 0 && !remainder)
+      emit(MOpcode::Neg, {dst});
   }
 
   void lowerBinary(const ir::BinaryInst &binary) {
@@ -341,27 +504,39 @@ private:
     auto lhs = value(binary.getOperand(0));
     auto rhs = value(binary.getOperand(1));
     const auto op = binary.getOpCode();
-    int shift = rhs.kind == OperandKind::Imm32 ? powerOfTwoShift(rhs.value) : 0;
-    if (op == ir::OpCode::Mul && !shift && lhs.kind == OperandKind::Imm32) {
-      std::swap(lhs, rhs);
-      shift = powerOfTwoShift(rhs.value);
-    }
     if (op == ir::OpCode::SDiv || op == ir::OpCode::SRem) {
-      const bool remainder = op == ir::OpCode::SRem;
-      if (shift)
-        lowerDivRemByPowerOfTwo(dst, lhs, shift, remainder);
-      else
-        lowerDivRem(dst, lhs, rhs, remainder);
+      lowerDivRem(binary, dst, lhs, rhs);
+      return;
+    }
+    if (op == ir::OpCode::Sub && lhs.kind == OperandKind::Imm32 && !lhs.value) {
+      emit(MOpcode::Mov, {dst, rhs});
+      emit(MOpcode::Neg, {dst});
+      return;
+    }
+    if (op != ir::OpCode::Sub && lhs.kind == OperandKind::Imm32)
+      std::swap(lhs, rhs);
+    if (op == ir::OpCode::Mul && rhs.kind == OperandKind::Imm32) {
+      if (int shift = powerOfTwoShift(rhs.value)) {
+        emit(MOpcode::Mov, {dst, lhs});
+        emit(MOpcode::Shl, {dst, MOperand::imm(shift)});
+      } else {
+        emit(MOpcode::Imul, {dst, inRegister(lhs), rhs});
+      }
       return;
     }
 
+    // LEA avoids a destructive add when both inputs have other users.
+    if (op == ir::OpCode::Add && lhs.isReg() && rhs.isReg() &&
+        binary.getOperand(0)->getUsers().size() > 1 &&
+        binary.getOperand(1)->getUsers().size() > 1) {
+      emit(MOpcode::Lea, {dst, MOperand::mem(lhs.reg, 0, rhs.reg)});
+      return;
+    }
     emit(MOpcode::Mov, {dst, lhs});
     if (op == ir::OpCode::Add)
       emit(MOpcode::Add, {dst, rhs});
     else if (op == ir::OpCode::Sub)
       emit(MOpcode::Sub, {dst, rhs});
-    else if (shift)
-      emit(MOpcode::Shl, {dst, MOperand::imm(shift)});
     else
       emit(MOpcode::Imul, {dst, rhs});
   }
@@ -390,11 +565,31 @@ private:
       return MOperand::mem(inRegister(base).reg, ir::signedI32(offset), index,
                            scale);
     };
+    auto materialize = [&](const MOperand &dst) {
+      if (!index && !offset) {
+        emit(MOpcode::Mov, {dst, base});
+      } else if (base.kind == OperandKind::GlobalAddr && index && scale == 1 &&
+                 !offset) {
+        // Add the symbol's OFFSET to an already scaled row index.
+        emit(MOpcode::Mov, {dst, MOperand::virt(index->id)});
+        emit(MOpcode::Add, {dst, base});
+      } else {
+        emit(MOpcode::Lea, {dst, address()});
+      }
+    };
     for (size_t i = 1; i < gep.getNumOperands(); ++i) {
       if (i > 1)
         element = static_cast<const ir::ArrayType *>(element)->getElementType();
       const auto stride = static_cast<uint32_t>(element->sizeInBytes());
-      const auto term = value(gep.getOperand(i));
+      auto *idx = gep.getOperand(i);
+      if (auto *add = dynamic_cast<ir::BinaryInst *>(idx);
+          add && foldsIntoIndex(*add)) {
+        const uint32_t delta = value(add->getOperand(1)).value;
+        offset +=
+            (add->getOpCode() == ir::OpCode::Add ? delta : 0u - delta) * stride;
+        idx = add->getOperand(0);
+      }
+      const auto term = value(idx);
       if (term.kind == OperandKind::Imm32) {
         offset += static_cast<uint32_t>(term.value) * stride;
         continue;
@@ -403,7 +598,7 @@ private:
       // accumulated address only when another dynamic dimension needs it.
       if (index) {
         auto partial = out_.newVReg();
-        emit(MOpcode::Lea, {partial, address()});
+        materialize(partial);
         base = partial;
         offset = 0;
       }
@@ -421,15 +616,15 @@ private:
                                base.symbol, ir::signedI32(offset), index, scale)
                          : address();
       foldedAddresses_.emplace(&gep, std::move(operand));
-    } else if (!index && !offset) {
-      emit(MOpcode::Mov, {value(&gep), base});
     } else {
-      emit(MOpcode::Lea, {value(&gep), address()});
+      materialize(value(&gep));
     }
   }
 
   void compare(const ir::ICmpInst &cmp) {
-    const auto lhs = inRegister(value(cmp.getOperand(0)));
+    auto lhs = value(cmp.getOperand(0));
+    if (!lhs.isMemory())
+      lhs = inRegister(lhs);
     emit(MOpcode::Cmp, {lhs, value(cmp.getOperand(1))});
   }
 

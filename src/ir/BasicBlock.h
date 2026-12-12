@@ -3,6 +3,7 @@
 #include "Instruction.h"
 
 #include <memory>
+#include <unordered_set>
 
 namespace sysy::ir {
 
@@ -24,7 +25,10 @@ public:
   Instruction *appendInst(std::unique_ptr<Instruction> inst);
   Instruction *insertFront(std::unique_ptr<Instruction> inst);
   Instruction *insertBeforeTerminator(std::unique_ptr<Instruction> inst);
+  void replaceInst(size_t index, std::unique_ptr<Instruction> replacement);
+  void moveBeforeTerminator(BasicBlock &source, size_t index);
   void eraseInst(Instruction *inst);
+  void eraseInsts(const std::unordered_set<Instruction *> &dead);
 
   bool isTerminated() const { return getTerminator() != nullptr; }
   Instruction *getTerminator() const;

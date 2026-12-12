@@ -29,8 +29,8 @@ const char *suffix(Cond condition) {
 
 const char *mnemonic(MOpcode op) {
   static constexpr std::array names = {
-      "mov", "lea", "add",  "sub", "imul", "cdq",  "idiv", "neg",
-      "xor", "shl", "shr",  "sar", "cmp",  "test", "set",  "movzx",
+      "mov", "lea", "add",  "sub", "imul", "cdq",  "idiv", "neg",   "and",
+      "xor", "shl", "shr",  "sar", "cmp",  "test", "set",  "movzx", "cmov",
       "jmp", "j",   "push", "pop", "call", "ret",  ";"};
   static_assert(names.size() == static_cast<size_t>(MOpcode::Comment) + 1);
   return names.at(static_cast<size_t>(op));
@@ -128,7 +128,8 @@ void writeEpilogue(std::ostream &out, const MFunction &function,
 
 void writeInstruction(std::ostream &out, const MInst &inst, int savedBytes) {
   out << "  " << mnemonic(inst.op);
-  if (inst.op == MOpcode::SetCC || inst.op == MOpcode::Jcc)
+  if (inst.op == MOpcode::SetCC || inst.op == MOpcode::Cmov ||
+      inst.op == MOpcode::Jcc)
     out << suffix(inst.cond);
   for (size_t i = 0; i < inst.operands.size(); ++i) {
     out << (i ? ", " : " ");

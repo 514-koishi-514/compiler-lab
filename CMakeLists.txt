@@ -12,6 +12,8 @@ add_subdirectory(third_party/antlr4-runtime)
 file(GLOB_RECURSE COMPILER_SOURCES CONFIGURE_DEPENDS src/*.cpp)
 add_executable(compiler ${COMPILER_SOURCES})
 target_include_directories(compiler PRIVATE src src/antlr)
+target_include_directories(compiler SYSTEM PRIVATE
+    "$<TARGET_PROPERTY:antlr4_shared,INTERFACE_INCLUDE_DIRECTORIES>")
 target_link_libraries(compiler PRIVATE antlr4_shared)
 
 option(BUILD_TESTING "Enable the public LLVM IR integration tests" OFF)

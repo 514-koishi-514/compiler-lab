@@ -1,5 +1,6 @@
 #include "Mem2RegPass.h"
 #include "DeadCodeElimPass.h"
+#include "Dominators.h"
 #include "ir/Module.h"
 
 #include <cstddef>
@@ -15,90 +16,6 @@ namespace sysy::opt {
 using namespace ir;
 
 namespace {
-
-using Blocks = std::vector<BasicBlock *>;
-using BlockIds = std::vector<size_t>;
-
-void postorder(BasicBlock *block, std::unordered_set<BasicBlock *> &seen,
-               Blocks &order) {
-  if (!seen.insert(block).second)
-    return;
-  for (auto *succ : block->getSuccessors())
-    postorder(succ, seen, order);
-  order.push_back(block);
-}
-
-// Reverse-postorder numbers decrease along immediate dominator links.
-size_t commonDominator(size_t left, size_t right, const BlockIds &idom) {
-  while (left != right) {
-    if (left > right)
-      left = idom[left];
-    else
-      right = idom[right];
-  }
-  return left;
-}
-
-BlockIds immediateDominators(const std::vector<BlockIds> &preds) {
-  const size_t unknown = preds.size();
-  BlockIds idom(preds.size(), unknown);
-  idom[0] = 0;
-  bool changed;
-  do {
-    changed = false;
-    for (size_t i = 1; i < preds.size(); ++i) {
-      size_t common = unknown;
-      for (auto pred : preds[i]) {
-        if (idom[pred] == unknown)
-          continue;
-        common = common == unknown ? pred : commonDominator(common, pred, idom);
-      }
-      if (idom[i] != common) {
-        idom[i] = common;
-        changed = true;
-      }
-    }
-  } while (changed);
-  return idom;
-}
-
-struct Dominators {
-  Blocks blocks;
-  std::vector<BlockIds> preds;
-  std::vector<BlockIds> children;
-  std::vector<BlockIds> frontier;
-  std::unordered_map<BasicBlock *, size_t> index;
-
-  explicit Dominators(const Blocks &order)
-      : blocks(order.rbegin(), order.rend()),
-        preds(blocks.size()),
-        children(blocks.size()),
-        frontier(blocks.size()) {
-    for (size_t i = 0; i < blocks.size(); ++i)
-      index.emplace(blocks[i], i);
-    for (size_t i = 0; i < blocks.size(); ++i) {
-      for (auto *succ : blocks[i]->getSuccessors())
-        preds[index.at(succ)].push_back(i);
-    }
-
-    const auto idom = immediateDominators(preds);
-    for (size_t i = 1; i < blocks.size(); ++i) {
-      children[idom[i]].push_back(i);
-      if (preds[i].size() < 2)
-        continue;
-      // For each join, walk only the unvisited part of each ancestor chain.
-      for (auto pred : preds[i]) {
-        while (pred != idom[i]) {
-          auto &joins = frontier[pred];
-          if (!joins.empty() && joins.back() == i)
-            break;
-          joins.push_back(i);
-          pred = idom[pred];
-        }
-      }
-    }
-  }
-};
 
 bool isPromotable(const AllocaInst &slot) {
   auto *type = slot.getAllocatedType();
@@ -228,7 +145,7 @@ private:
     for (auto [phi, slotId] : merges_[blockId])
       define(slotId, phi);
 
-    std::vector<Instruction *> erased;
+    std::unordered_set<Instruction *> erased;
     for (auto &inst : block->getInstructions()) {
       auto slotId = accessedSlot(*inst);
       if (!slotId)
@@ -237,10 +154,9 @@ private:
         inst->replaceAllUsesWith(slots_[*slotId].values.back());
       else
         define(*slotId, inst->getOperand(0));
-      erased.push_back(inst.get());
+      erased.insert(inst.get());
     }
-    for (auto *inst : erased)
-      inst->eraseFromParent();
+    block->eraseInsts(erased);
 
     for (auto *succ : block->getSuccessors()) {
       for (auto [phi, slotId] : merges_[dom_.index.at(succ)])
@@ -261,14 +177,12 @@ private:
 
 bool promote(Function &function, Module &module) {
   bool changed = false;
-  Blocks order;
-  std::unordered_set<BasicBlock *> seen;
-  postorder(function.getEntryBlock(), seen, order);
-  if (order.size() != function.getBlocks().size())
+  const Dominators dom(function.getEntryBlock());
+  if (dom.blocks.size() != function.getBlocks().size())
     changed |= DeadCodeElimPass::pruneUnreachable(function);
 
-  // Merge parallel edges before computing predecessors and phi inputs.
-  for (auto *block : order) {
+  // Merge parallel edges before populating phi inputs.
+  for (auto *block : dom.blocks) {
     auto *br = dynamic_cast<BranchInst *>(block->getTerminator());
     if (br && br->isConditional() &&
         br->getSuccessors()[0] == br->getSuccessors()[1]) {
@@ -276,7 +190,6 @@ bool promote(Function &function, Module &module) {
       changed = true;
     }
   }
-  const Dominators dom(order);
   changed |= Promotion(dom, module).run();
   return changed;
 }

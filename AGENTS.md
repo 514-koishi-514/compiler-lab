@@ -41,8 +41,10 @@ src/
 ├── opt/                        # Machine-independent IR optimizations (Pass/Strategy pattern)
 │   ├── Pass.h                  # Pass interface
 │   ├── PassManager.{h,cpp}     # Pass pipeline runner
+│   ├── Dominators.{h,cpp}      # Reverse postorder, dominator tree and dominance frontiers
 │   ├── Mem2RegPass.{h,cpp}     # Scalar alloca promotion to SSA (Dominator tree + Phi insertion)
 │   ├── ConstFoldPass.{h,cpp}   # Constant folding & algebraic identities
+│   ├── PureExprPass.{h,cpp}    # Pure loop-invariant code motion and dominator-tree CSE
 │   └── DeadCodeElimPass.{h,cpp}# Unreachable CFG pruning + dead pure instruction removal
 └── backend/                    # IR -> 32-bit x86 MASM (UASM 2.57 COFF-compatible)
     ├── BackendPipeline.{h,cpp} # emitMasm runs lowering, allocation, peephole cleanup and emission

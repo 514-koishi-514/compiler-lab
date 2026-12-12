@@ -88,12 +88,50 @@ BasicBlock::insertBeforeTerminator(std::unique_ptr<Instruction> inst) {
                 std::move(inst));
 }
 
+void BasicBlock::replaceInst(size_t index,
+                             std::unique_ptr<Instruction> replacement) {
+  auto &old = instructions_.at(index);
+  if (!replacement || old->isTerminator())
+    throw std::invalid_argument("expected a non-terminator replacement");
+  validateInsertion(index, *replacement);
+  old->replaceAllUsesWith(replacement.get());
+  replacement->parent_ = this;
+  old = std::move(replacement);
+}
+
+void BasicBlock::moveBeforeTerminator(BasicBlock &source, size_t index) {
+  auto &inst = source.instructions_.at(index);
+  if (&source == this || parent_ != source.parent_ || inst->isTerminator() ||
+      inst->getOpCode() == OpCode::Phi)
+    throw std::invalid_argument(
+        "expected ordinary instruction in another block");
+  size_t pos = instructions_.size() - (isTerminated() ? 1 : 0);
+  validateInsertion(pos, *inst);
+  inst->parent_ = this;
+  instructions_.insert(instructions_.begin() + pos, std::move(inst));
+  source.instructions_.erase(source.instructions_.begin() + index);
+}
+
 void BasicBlock::eraseInst(Instruction *inst) {
   auto it = std::find_if(instructions_.begin(), instructions_.end(),
                          [inst](const auto &p) { return p.get() == inst; });
   if (it == instructions_.end() || inst->hasUses())
     throw std::logic_error("cannot erase missing or used instruction");
   instructions_.erase(it);
+}
+
+// Compact long blocks once when a pass removes many instructions.
+void BasicBlock::eraseInsts(const std::unordered_set<Instruction *> &dead) {
+  if (dead.empty())
+    return;
+  for (auto *inst : dead) {
+    if (!inst || inst->getParent() != this || inst->hasUses())
+      throw std::logic_error("cannot erase missing or used instruction");
+  }
+  auto end =
+      std::remove_if(instructions_.begin(), instructions_.end(),
+                     [&](const auto &inst) { return dead.count(inst.get()); });
+  instructions_.erase(end, instructions_.end());
 }
 
 std::vector<BasicBlock *> BasicBlock::getSuccessors() const {
